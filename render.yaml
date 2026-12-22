@@ -3,7 +3,7 @@ services:
     name: patamahali-marketplace
     runtime: python
     plan: starter
-    buildCommand: pip install -r requirements.txt && python cache_gallery_images.py
+    buildCommand: pip install -r requirements.txt
     startCommand: gunicorn app:app --workers 1 --threads 4 --timeout 120
     healthCheckPath: /
     disk:
@@ -15,7 +15,3 @@ services:
         sync: false
       - key: ADMIN_PASSWORD
         sync: false
-      - key: PUBLIC_BASE_URL
-        value: https://trorinovationstech.co.ke
-      - key: DATA_DIR
-        value: /var/data
