@@ -1,0 +1,54 @@
+PATAMAHALI SEARCH VISIBILITY PATCH
+Date: 22 December 2026
+Target project: the existing Discovery-main Flask project
+
+FILES TO REPLACE (5 only)
+- app.py
+- templates/base.html
+- templates/homes.html
+- templates/index.html
+- templates/place_page.html
+
+WHAT THIS PATCH CHANGES
+1. Sitemap quality:
+   - Stops advertising /homes as an indexable destination.
+   - Publishes the clean category landing URLs instead.
+   - Removes empty county, constituency and area pages from the sitemap until real, approved, current property listings support them.
+   - Keeps genuine published listing detail pages and listing-backed local/category pages in the sitemap.
+2. Duplicate/filter URL handling:
+   - /homes remains available to people as the interactive search page, but returns noindex,follow in both HTML and X-Robots-Tag.
+   - Search engines are directed to the clean /property-search/... category pages.
+3. Internal discovery:
+   - Main navigation and homepage category links now point to the clean category landing URLs.
+   - The homepage focuses its visible text on Kenyan rentals, short stays, land, property sales and commercial property rather than the wider company network.
+   - Adds natural Kenyan search wording such as nyumba za kupanga, vyumba vya kupanga, keja, kiwanja and ghala.
+4. Empty local pages:
+   - County/constituency/area pages with no live listings remain accessible to visitors, but are marked noindex,follow until they contain genuine inventory.
+5. AI discovery:
+   - /llms.txt describes PataMahali and property searches first; company/operator detail is secondary.
+6. Deployment verification:
+   - Responses include X-PataMahali-Build: search-visibility-cleanup-20261222.
+
+IMAGES / PROPERTY DATA
+- No image, logo, gallery, CSS, JavaScript, property photo, image URL, image manifest, or database file is included in this patch.
+- No image files or image references were changed while preparing it.
+- This patch does not replace the complete project.
+
+DEPLOYMENT
+1. Back up the existing GitHub project and live SQLite data before replacing anything.
+2. Extract this ZIP into the root of the existing GitHub repository, preserving the templates/ folder structure. Replace only the 5 listed files.
+3. Commit and push to the branch used by the existing Render service.
+4. After Render deploys, check:
+   https://trorinovationstech.co.ke/robots.txt
+   https://trorinovationstech.co.ke/sitemap.xml
+   https://trorinovationstech.co.ke/property-search/homes-for-rent
+   https://trorinovationstech.co.ke/property-search/hotels-and-short-stays
+5. Verify the homepage response header. In PowerShell:
+   (Invoke-WebRequest -Uri 'https://trorinovationstech.co.ke/').Headers['X-PataMahali-Build']
+   Expected value: search-visibility-cleanup-20261222
+6. In Google Search Console, submit https://trorinovationstech.co.ke/sitemap.xml, then inspect the homepage and the clean category landing pages. Request indexing for those important pages after deployment.
+
+IMPORTANT
+The noindex status for /homes and empty local pages is intentional, not a failure. Those pages stay accessible to users and crawlers can follow their links. The clean category pages and genuine live property pages are the preferred search destinations.
+
+This patch fixes source-level indexing and discovery weaknesses found in the uploaded project. It cannot confirm or clear account-specific Search Console errors until Google recrawls the live site and the private Search Console Page indexing report is checked. The live site and the ZIP source appeared to serve different homepage content during the public check; the new build header is included to expose that deployment mismatch if it remains.

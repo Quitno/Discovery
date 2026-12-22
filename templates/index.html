@@ -1,10 +1,10 @@
 {% extends 'base.html' %}
 {% block title %}Find Houses for Rent and Property in Kenya | PataMahali{% endblock %}
-{% block meta_description %}Find houses for rent in Kenya, bedsitters, apartments, homes for sale, land and plots, shops and offices. Search by county, constituency, estate and neighbourhood on PataMahali, a Kenyan house-hunting platform.{% endblock %}
+{% block meta_description %}Find houses to rent, bedsitters, rooms to let and nyumba za kupanga in Kenya. Browse Airbnb stays, hotels, land for sale, shops and property by county on PataMahali.{% endblock %}
 {% block head %}
 <meta name="robots" content="index,follow,max-image-preview:large">
 <meta name="googlebot" content="index,follow,max-image-preview:large">
-<script type="application/ld+json">{{ {'@context':'https://schema.org','@graph':[{'@type':'Organization','@id':public_base() ~ '/company#organization','name':'Toror Technology & Innovations Ltd','alternateName':['Toror Technology and Innovations Ltd','Toror Technology and Innovations','Toror TRT'],'url':public_base() ~ '/company','description':'A Kenyan technology company building and operating practical digital products, web platforms and business software.','areaServed':{'@type':'Country','name':'Kenya'},'sameAs':['https://www.instagram.com/trtechnologyinnovations/']},{'@type':'WebSite','@id':public_base() ~ '/#website','name':'PataMahali','description':'A Kenyan property discovery platform for homes, rentals, stays, land and commercial spaces.','url':public_base() ~ '/','publisher':{'@id':public_base() ~ '/company#organization'},'potentialAction':{'@type':'SearchAction','target':public_base() ~ '/homes?q={search_term_string}','query-input':'required name=search_term_string'}}]}|tojson }}</script>
+<script type="application/ld+json">{{ {'@context':'https://schema.org','@type':'WebSite','name':'PataMahali','url':public_base() ~ '/','description':'Kenyan property discovery marketplace for rentals, bedsitters, apartments, short stays, hotels, land, property for sale and commercial spaces.','inLanguage':'en-KE'}|tojson }}</script>
 {% endblock %}
 {% block content %}
 <section class="pm-welcome" aria-labelledby="pm-welcome-title">
@@ -24,46 +24,37 @@
   <div class="pm-network-inner">
     <div class="pm-network-heading">
       <div>
-        <span class="pm-network-eyebrow">THE TOROR DIGITAL NETWORK</span>
-        <h2 id="pm-network-title">More useful platforms. One connected network.</h2>
-        <p>PataMahali is a Kenyan property platform by <a href="{{ url_for('company_profile') }}">Toror Technology &amp; Innovations Ltd</a>. Explore other services and products from the same technology company.</p>
+        <span class="pm-network-eyebrow">PROPERTY SEARCH ACROSS KENYA</span>
+        <h2 id="pm-network-title">Find rentals, stays, land and commercial property.</h2>
+        <p>Browse houses and rooms to rent, bedsitters, studios, apartments, furnished accommodation, hotels, guest houses, land and plots for sale, shops, offices and warehouses.</p>
       </div>
-      <a class="pm-network-company-link" href="{{ url_for('company_profile') }}">Meet the company <span aria-hidden="true">↗</span></a>
     </div>
-    <div class="pm-network-carousel" data-network-carousel aria-label="Toror products and services">
-      <button class="pm-network-arrow pm-network-prev" type="button" data-network-prev aria-label="Scroll to previous platforms">‹</button>
-      <div class="pm-network-track" data-network-track tabindex="0" aria-label="Swipe or scroll to explore platforms">
-        {% for item in toror_network_links %}
-        <a class="pm-network-card" href="{{ item.url }}" target="_blank" rel="noopener noreferrer" style="--network-index:{{ loop.index0 }}">
-          <span class="pm-network-card-top"><span class="pm-network-card-mark" aria-hidden="true">{{ item.label[:1]|upper }}</span><span class="pm-network-card-kicker">TOROR PLATFORM</span></span>
-          <strong>{{ item.label }}</strong>
-          <span class="pm-network-card-description">{{ item.description }}</span>
-          <span class="pm-network-card-open">Explore platform <span aria-hidden="true">↗</span></span>
-        </a>
-        {% endfor %}
-      </div>
-      <button class="pm-network-arrow pm-network-next" type="button" data-network-next aria-label="Scroll to next platforms">›</button>
-    </div>
-    <div class="pm-network-bottomline"><span>Swipe on mobile or use the arrows to explore.</span><a href="{{ url_for('company_profile') }}">View Toror Technology &amp; Innovations Ltd</a></div>
+    <nav class="pm-search-category-links" aria-label="Browse property categories">
+      {% if 'residential' in public_categories %}<a href="{{ url_for('property_search_page', category_slug='homes-for-rent') }}">Houses &amp; rentals</a>{% endif %}
+      {% if 'short_stay' in public_categories %}<a href="{{ url_for('property_search_page', category_slug='hotels-and-short-stays') }}">Airbnb, hotels &amp; short stays</a>{% endif %}
+      {% if 'commercial' in public_categories %}<a href="{{ url_for('property_search_page', category_slug='shops-and-commercial-property') }}">Shops &amp; offices</a>{% endif %}
+      {% if 'industrial' in public_categories %}<a href="{{ url_for('property_search_page', category_slug='warehouses-and-godowns') }}">Warehouses &amp; godowns</a>{% endif %}
+      {% if 'land_sale' in public_categories %}<a href="{{ url_for('property_search_page', category_slug='land-and-plots-for-sale') }}">Land &amp; plots for sale</a>{% endif %}
+      {% if 'property_sale' in public_categories %}<a href="{{ url_for('property_search_page', category_slug='houses-and-property-for-sale') }}">Houses &amp; property for sale</a>{% endif %}
+    </nav>
+    <p class="pm-network-bottomline">Search in English, Kiswahili and everyday Kenyan terms, including <strong>nyumba za kupanga</strong>, <strong>nyumba za kukodisha</strong>, <strong>vyumba vya kupanga</strong>, <strong>keja</strong>, <strong>Airbnb</strong>, <strong>BnB</strong>, <strong>kiwanja</strong>, <strong>shamba</strong>, <strong>duka</strong> and <strong>ghala</strong>.</p>
   </div>
 </section>
-
 <section class="pm-search-discovery" aria-labelledby="pm-search-discovery-title">
   <div class="pm-search-discovery-inner">
     <span class="pm-network-eyebrow">PROPERTY DISCOVERY ACROSS KENYA</span>
     <h2 id="pm-search-discovery-title">Find a place to rent, buy, stay or do business.</h2>
     <p>Search houses for rent, bedsitters, apartments, furnished stays, hotels, land and plots, shops, offices and warehouses on PataMahali. Narrow your search by county, town, estate and neighbourhood, then open a property to view its photographs, features, price and contact details.</p>
     <nav class="pm-search-category-links" aria-label="Popular property searches">
-      <a href="{{ url_for('homes', category='residential') }}">Houses &amp; rentals</a>
-      <a href="{{ url_for('homes', category='short_stay') }}">Airbnb &amp; short stays</a>
-      <a href="{{ url_for('homes', category='short_stay', type='Hotel room') }}">Hotels</a>
-      <a href="{{ url_for('homes', category='land_sale') }}">Land &amp; plots</a>
-      <a href="{{ url_for('homes', category='property_sale') }}">Property for sale</a>
-      <a href="{{ url_for('homes', category='commercial') }}">Shops &amp; offices</a>
-      <a href="{{ url_for('homes', category='industrial') }}">Warehouses</a>
+      {% if 'residential' in public_categories %}<a href="{{ url_for('property_search_page', category_slug='homes-for-rent') }}">Houses &amp; rentals</a>{% endif %}
+      {% if 'short_stay' in public_categories %}<a href="{{ url_for('property_search_page', category_slug='hotels-and-short-stays') }}">Airbnb, hotels &amp; short stays</a>{% endif %}
+      {% if 'land_sale' in public_categories %}<a href="{{ url_for('property_search_page', category_slug='land-and-plots-for-sale') }}">Land &amp; plots</a>{% endif %}
+      {% if 'property_sale' in public_categories %}<a href="{{ url_for('property_search_page', category_slug='houses-and-property-for-sale') }}">Property for sale</a>{% endif %}
+      {% if 'commercial' in public_categories %}<a href="{{ url_for('property_search_page', category_slug='shops-and-commercial-property') }}">Shops &amp; offices</a>{% endif %}
+      {% if 'industrial' in public_categories %}<a href="{{ url_for('property_search_page', category_slug='warehouses-and-godowns') }}">Warehouses &amp; godowns</a>{% endif %}
       <a href="{{ url_for('places_index') }}">Browse all 47 counties</a>
     </nav>
-    <div class="pm-search-discovery-footer"><span>A Kenyan digital property platform operated by Toror Technology &amp; Innovations Ltd.</span><a href="{{ url_for('company_profile') }}">Company profile ↗</a></div>
+    <div class="pm-search-discovery-footer"><span>Browse property by need and location across Kenya.</span><a href="{{ url_for('places_index') }}">Explore all 47 counties</a></div>
   </div>
 </section>
 {% endblock %}

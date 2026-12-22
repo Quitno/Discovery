@@ -66,12 +66,12 @@
     <nav class="main-nav" id="mainNav" data-nav aria-label="Site navigation">
       <a class="nav-site-builder" href="/get-your-own-site"><strong>Get your own site</strong><small>Choose what you need · see an instant estimate</small></a>
       <div class="drawer-heading"><strong>Find property</strong><span>Search across Kenya</span></div>
-      {% if 'residential' in public_categories %}<a href="/homes?category=residential">Rentals</a>{% endif %}
-      {% if 'short_stay' in public_categories %}<a href="/homes?category=short_stay">Airbnb & short stays</a><a href="/homes?category=short_stay&amp;type=Hotel%20room">Hotels</a>{% endif %}
-      {% if 'commercial' in public_categories %}<a href="/homes?category=commercial">Shops & offices</a>{% endif %}
-      {% if 'industrial' in public_categories %}<a href="/homes?category=industrial">Warehouses & godowns</a>{% endif %}
-      {% if 'land_sale' in public_categories %}<a href="/homes?category=land_sale">Land & plots</a>{% endif %}
-      {% if 'property_sale' in public_categories %}<a href="/homes?category=property_sale">Property for sale</a>{% endif %}
+      {% if 'residential' in public_categories %}<a href="{{ url_for('property_search_page', category_slug='homes-for-rent') }}">Rentals</a>{% endif %}
+      {% if 'short_stay' in public_categories %}<a href="{{ url_for('property_search_page', category_slug='hotels-and-short-stays') }}">Airbnb & short stays</a><a href="{{ url_for('property_search_page', category_slug='hotels-and-short-stays') }}">Hotels</a>{% endif %}
+      {% if 'commercial' in public_categories %}<a href="{{ url_for('property_search_page', category_slug='shops-and-commercial-property') }}">Shops & offices</a>{% endif %}
+      {% if 'industrial' in public_categories %}<a href="{{ url_for('property_search_page', category_slug='warehouses-and-godowns') }}">Warehouses & godowns</a>{% endif %}
+      {% if 'land_sale' in public_categories %}<a href="{{ url_for('property_search_page', category_slug='land-and-plots-for-sale') }}">Land & plots</a>{% endif %}
+      {% if 'property_sale' in public_categories %}<a href="{{ url_for('property_search_page', category_slug='houses-and-property-for-sale') }}">Property for sale</a>{% endif %}
       {% if site_settings.get('show_partner_directory_enabled','1') == '1' %}<a href="/partners">Property partners</a>{% endif %}
       <div class="drawer-network-heading">OTHER TOROR PLATFORMS</div>
       {% for network_site in toror_network_links %}<a class="nav-network-link" href="{{ network_site.url }}" target="_blank" rel="noopener noreferrer">{{ network_site.label }} <span aria-hidden="true">↗</span></a>{% endfor %}

@@ -4,7 +4,7 @@
 {% block title %}{% if page_kind=='county' %}Houses, Rentals and Property in {{ place_label }} County, Kenya{% elif page_kind=='constituency' %}Houses and Property in {{ place_label }}, {{ county }} County{% else %}Property and House Search in {{ place_label }}, {{ county }} County{% endif %} | PataMahali{% endblock %}
 {% block meta_description %}{{ summary }} Find houses for rent, apartments, homes for sale, land, shops and commercial spaces in {{ place_label }}{% if page_kind!='county' %}, {{ county }} County{% endif %}, Kenya. Search by estate, ward, road or nearby landmark on PataMahali.{% endblock %}
 {% block head %}
-<meta name="robots" content="{{ 'index,follow,max-image-preview:large' if page_kind != 'locality' or listings else 'noindex,follow' }}">
+<meta name="robots" content="{{ 'index,follow,max-image-preview:large' if listings else 'noindex,follow' }}">
 <meta property="og:type" content="website">
 <script type="application/ld+json">{{ {'@context':'https://schema.org','@type':'CollectionPage','name':place_label ~ ' property search','description':summary,'url':canonical_url,'isPartOf':{'@type':'WebSite','name':site_settings.get('site_name','PataMahali'),'url':public_base() + '/' }}|tojson }}</script>
 {% endblock %}

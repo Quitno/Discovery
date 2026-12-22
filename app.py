@@ -1114,6 +1114,8 @@ def device_label(user_agent: str) -> str:
 
 @app.after_request
 def record_page_view(response):
+    # Lets the site owner confirm that the SEO cleanup revision is actually live.
+    response.headers.setdefault("X-PataMahali-Build", "search-visibility-cleanup-20261222")
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
@@ -1136,6 +1138,10 @@ def record_page_view(response):
     )
     if is_private_account_traffic:
         response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+    # Keep user-driven filter/search URLs out of the index; clean category
+    # landing pages are linked from the public navigation and sitemap instead.
+    if request.path == "/homes":
+        response.headers["X-Robots-Tag"] = "noindex, follow"
     if (not is_admin_traffic and request.method == "GET" and response.status_code < 400 and request.endpoint not in {
         "static", "manifest", "service_worker", "icon_svg", "favicon", "robots_txt", "sitemap_xml", "qr_platform", "listing_qr", "promo_media"
     }):
@@ -3873,74 +3879,110 @@ def robots_txt():
 @app.route("/sitemap.xml")
 def sitemap_xml():
     from xml.sax.saxutils import escape
+
     base = public_base()
-    # Core public destinations. Exclude sign-in, account, admin and legal utility
-    # URLs; the sitemap should focus on pages useful to property seekers.
-    locs = [
-        base + "/", base + "/homes", base + "/partners", base + "/places",
-        base + "/about", base + "/company", base + "/how-to-use", base + "/contact",
-        base + "/get-your-own-site",
-    ]
-    for county, constituencies in COUNTY_CONSTITUENCIES.items():
-        county_path = url_for("county_page", county_slug=slugify(county))
-        locs.append(base + county_path)
-        for constituency in constituencies:
-            constituency_path = url_for("constituency_page", county_slug=slugify(county), constituency_slug=slugify(constituency))
-            locs.append(base + constituency_path)
-    # Search-intent hubs for rentals, land, sale property, hospitality, commerce and warehouses.
+    # /homes is an interactive filter/search tool; the clean category landing
+    # pages below are its indexable equivalents. Do not list filter URLs here.
+    locs = [base + "/", base + "/places", base + "/partners", base + "/about", base + "/contact"]
+
+    # Category landing pages are the primary search-entry pages. They are
+    # distinct, crawlable URLs and remain useful even while inventory grows.
+    enabled_categories = visible_categories()
     for category_slug, category_info in SEO_CATEGORY_PAGES.items():
-        if category_info["category"] in visible_categories():
+        if category_info["category"] in enabled_categories:
             locs.append(base + url_for("property_search_page", category_slug=category_slug))
-    # Submit category/location combinations only when real active inventory supports them.
-    # Broad county and constituency directories remain available regardless of inventory.
+
     rows = public_listings(limit=10000)
     listing_lastmod = {}
+    backed_counties = set()
+    backed_constituencies = set()
+    backed_areas = set()
     backed_county_categories = set()
     backed_constituency_categories = set()
     backed_area_categories = set()
+
     for row in rows:
+        listing_url = base + url_for("listing_detail", listing_id=row["id"])
+        locs.append(listing_url)
         try:
             changed = (row["updated_at"] or row["posted_at"] or "")[:10]
             if re.fullmatch(r"\d{4}-\d{2}-\d{2}", changed):
-                listing_lastmod[base + url_for("listing_detail", listing_id=row["id"])] = changed
+                listing_lastmod[listing_url] = changed
         except (KeyError, TypeError):
             pass
+
+        county_name = (row["county"] or "").strip()
+        constituency_name = (row["constituency"] or "").strip()
+        if county_name not in COUNTY_CONSTITUENCIES:
+            continue
+        backed_counties.add(county_name)
+        if constituency_name in COUNTY_CONSTITUENCIES[county_name]:
+            backed_constituencies.add((county_name, constituency_name))
+
+        local_area = (row["local_area"] or row["ward"] or "").strip()
+        if local_area and constituency_name in COUNTY_CONSTITUENCIES[county_name]:
+            backed_areas.add((county_name, constituency_name, local_area))
+
         if row["category"] in {info["category"] for info in SEO_CATEGORY_PAGES.values()}:
-            cat_slug = next((slug for slug, info in SEO_CATEGORY_PAGES.items() if info["category"] == row["category"]), None)
-            county_name = (row["county"] or "").strip()
-            con_name = (row["constituency"] or "").strip()
-            if cat_slug and county_name in COUNTY_CONSTITUENCIES:
-                backed_county_categories.add((cat_slug, county_name))
-                if con_name in COUNTY_CONSTITUENCIES[county_name]:
-                    backed_constituency_categories.add((cat_slug, county_name, con_name))
-                    exact_area = (row["local_area"] or row["ward"] or "").strip()
-                    if exact_area:
-                        backed_area_categories.add((cat_slug, county_name, con_name, exact_area))
-    for cat_slug, county_name in sorted(backed_county_categories):
-        locs.append(base + url_for("property_search_page", category_slug=cat_slug, county_slug=slugify(county_name)))
-    for cat_slug, county_name, con_name in sorted(backed_constituency_categories):
-        locs.append(base + url_for("property_search_page", category_slug=cat_slug, county_slug=slugify(county_name), constituency_slug=slugify(con_name)))
-    for cat_slug, county_name, con_name, exact_area in sorted(backed_area_categories):
-        locs.append(base + url_for("property_search_page", category_slug=cat_slug, county_slug=slugify(county_name), constituency_slug=slugify(con_name), area_slug=slugify(exact_area)))
+            category_slug = next((slug for slug, info in SEO_CATEGORY_PAGES.items()
+                                  if info["category"] == row["category"]), None)
+            if category_slug:
+                backed_county_categories.add((category_slug, county_name))
+                if constituency_name in COUNTY_CONSTITUENCIES[county_name]:
+                    backed_constituency_categories.add((category_slug, county_name, constituency_name))
+                    if local_area:
+                        backed_area_categories.add((category_slug, county_name, constituency_name, local_area))
+
+    # Local directory pages only enter the sitemap when genuine, current,
+    # approved listings support them. Empty template-only pages remain usable
+    # through the directory but are not promoted as search landing pages.
+    for county_name in sorted(backed_counties):
+        locs.append(base + url_for("county_page", county_slug=slugify(county_name)))
+    for county_name, constituency_name in sorted(backed_constituencies):
+        locs.append(base + url_for("constituency_page", county_slug=slugify(county_name),
+                                   constituency_slug=slugify(constituency_name)))
+    for county_name, constituency_name, local_area in sorted(backed_areas):
+        locs.append(base + url_for("place_area_page", county_slug=slugify(county_name),
+                                   area_slug=slugify(local_area)))
+
+    for category_slug, county_name in sorted(backed_county_categories):
+        locs.append(base + url_for("property_search_page", category_slug=category_slug,
+                                   county_slug=slugify(county_name)))
+    for category_slug, county_name, constituency_name in sorted(backed_constituency_categories):
+        locs.append(base + url_for("property_search_page", category_slug=category_slug,
+                                   county_slug=slugify(county_name),
+                                   constituency_slug=slugify(constituency_name)))
+    for category_slug, county_name, constituency_name, local_area in sorted(backed_area_categories):
+        locs.append(base + url_for("property_search_page", category_slug=category_slug,
+                                   county_slug=slugify(county_name),
+                                   constituency_slug=slugify(constituency_name),
+                                   area_slug=slugify(local_area)))
+
+    # Include a ward page only when an actual live listing names that ward.
     for row in rows:
-        locs.append(base + url_for("listing_detail", listing_id=row["id"]))
-        county = (row["county"] or "").strip()
-        if county and county in COUNTY_CONSTITUENCIES:
-            exact_area = (row["local_area"] or row["ward"] or "").strip()
-            if exact_area:
-                locs.append(base + url_for("place_area_page", county_slug=slugify(county), area_slug=slugify(exact_area)))
-            ward = (row["ward"] or "").strip()
-            constituency = (row["constituency"] or "").strip()
-            if ward and constituency and ward in ward_map(county).get(constituency, []):
-                locs.append(base + url_for("ward_page", county_slug=slugify(county), constituency_slug=slugify(constituency), ward_slug=slugify(ward)))
+        county_name = (row["county"] or "").strip()
+        constituency_name = (row["constituency"] or "").strip()
+        ward = (row["ward"] or "").strip()
+        if (county_name in COUNTY_CONSTITUENCIES
+                and constituency_name in COUNTY_CONSTITUENCIES[county_name]
+                and ward and ward in ward_map(county_name).get(constituency_name, [])):
+            locs.append(base + url_for("ward_page", county_slug=slugify(county_name),
+                                       constituency_slug=slugify(constituency_name),
+                                       ward_slug=slugify(ward)))
+
     locs = list(dict.fromkeys(locs))
     xml_urls = []
     for loc in locs:
         lastmod = listing_lastmod.get(loc)
         extra = f"<lastmod>{escape(lastmod)}</lastmod>" if lastmod else ""
         xml_urls.append(f"<url><loc>{escape(loc)}</loc>{extra}</url>")
-    xml = '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + "".join(xml_urls) + "</urlset>"
-    return app.response_class(xml, mimetype="application/xml")
+
+    xml = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+           '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+           + "".join(xml_urls) + "</urlset>")
+    response = app.response_class(xml, mimetype="application/xml")
+    response.headers["Cache-Control"] = "public, max-age=900"
+    return response
 
 
 
@@ -3948,30 +3990,30 @@ def sitemap_xml():
 def llms_txt():
     base = public_base()
     body = [
-        "# Toror Technology & Innovations Ltd",
-        "A Kenyan technology company building and operating practical digital products, web platforms and business software.",
+        "# PataMahali — Kenya Property Marketplace",
+        "PataMahali helps people discover houses and rooms for rent, bedsitters, apartments, short-stay accommodation, hotels, land and plots, property for sale, shops, offices and warehouses across Kenya.",
+        "Search by county, constituency, ward, estate, town, road, landmark or neighbourhood.",
+        "Common search language includes houses to rent, rooms to let, bedsitters, nyumba za kupanga, nyumba za kukodisha, vyumba vya kupanga, keja, Airbnb, BnB, guest houses, land for sale, viwanja, mashamba, shops, offices, godowns and warehouses.",
+        "PataMahali is operated by Toror Technology & Innovations Ltd.",
         "",
-        "## Company", f"- Company profile: {base}/company",
-        "- Company name variants: Toror Technology & Innovations Ltd; Toror Technology and Innovations Ltd; Toror TRT.",
-        "- Public Instagram profile: https://www.instagram.com/trtechnologyinnovations/",
-        "- PataMahali is a Kenya-focused property discovery platform operated by Toror Technology & Innovations Ltd.",
-        "- Denmart is an online supermarket platform associated with the Toror digital product portfolio: https://denmart.co.ke/",
-        "- Travel, tours and group retreats: https://travel.trorinovationstech.co.ke/",
-        "- OEdge rides, delivery and moving services: https://oedge.onrender.com/services",
-        "- TRT furniture and interiors: https://trt-isfa.onrender.com/",
-        "- Luxhari fashion and modelling: https://luxhari.onrender.com/",
-        "- Toror apps and downloads: https://apps.trorinovationstech.co.ke/",
-        "- Barcode tools: https://barcode.trorinovationstech.co.ke/",
-        "",
-        f"## {setting('site_name', 'PataMahali')}",
-        "", setting("site_description", "Kenya property marketplace for houses, rentals, land and commercial space."), "",
-        "## Core pages", f"- Home: {base}/", f"- Search properties: {base}/homes",
-        f"- Get your own website or app: {base}/get-your-own-site",
-        f"- All counties and place directory: {base}/places", f"- Property partners: {base}/partners",
+        "## Main pages",
+        f"- Home: {base}/",
+        f"- Browse property: {base}/homes",
+        f"- Browse all 47 counties: {base}/places",
+        f"- Property partners: {base}/partners",
         *[f"- {info['label']}: {base}/property-search/{slug}" for slug, info in SEO_CATEGORY_PAGES.items()],
-        "", "## Location coverage", "The directory includes all 47 Kenyan counties and their 290 constituencies, plus curated ward, estate, town, road and locality links where available. Exact localities can also be entered by property owners.",
-        "", "## Listing trust", "A property photo on the home page may be illustrative. A property is advertised as a live listing only after it is submitted by a property partner and passes the platform's payment, identity, location and approval checks.",
-        "", "## Contact", f"- Site: {base}/", f"- Privacy: {base}/privacy", f"- Terms: {base}/terms", ""
+        "",
+        "## Location coverage",
+        "The location directory includes all 47 Kenyan counties and their constituencies, with ward, estate, town and locality references where available.",
+        "",
+        "## Listing trust and photographs",
+        "A property is presented as a live listing only after it is submitted by a property partner and passes the platform's payment, identity, location, availability and approval checks. Illustrative category photography is not evidence that a particular property is available.",
+        "",
+        "## Operator and policies",
+        f"- Operator: {base}/company",
+        f"- Privacy: {base}/privacy",
+        f"- Terms: {base}/terms",
+        "",
     ]
     return app.response_class("\n".join(body), mimetype="text/plain")
 
