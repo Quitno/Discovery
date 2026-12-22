@@ -6,10 +6,13 @@ import os
 import secrets
 import shutil
 import sqlite3
+import tempfile
+import zipfile
 import uuid
 import hmac
 import hashlib
 import re
+import random
 from difflib import SequenceMatcher
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -26,6 +29,22 @@ from flask import (
 from markupsafe import Markup
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
+# Materialize the compressed gallery on services that use dashboard build commands
+# instead of the repository's render.yaml. The regular Render build has already
+# cached the images, so this fallback normally completes immediately. Any source
+# failures are non-fatal and the templates retain image fallbacks.
+import importlib as _pm_importlib
+import photo_rails as _pm_photo_rails
+_pm_gallery_dir = Path(__file__).resolve().parent / "static" / "img" / "gallery"
+if not any(_pm_gallery_dir.glob("*.webp")):
+    try:
+        from cache_gallery_images import run as _pm_run_gallery_cache
+        _pm_run_gallery_cache(only_missing=True)
+        _pm_photo_rails = _pm_importlib.reload(_pm_photo_rails)
+    except Exception as _pm_gallery_exc:
+        print(f"WARNING: PataMahali gallery cache could not be built at startup: {_pm_gallery_exc}")
+PHOTO_SECTIONS = _pm_photo_rails.PHOTO_SECTIONS
+from source_listings import SOURCE_PROPERTY_SEEDS, SOURCE_PUBLIC_DESCRIPTIONS, SOURCE_UNIT_OPTIONS
 from places import (
     COUNTY_CONSTITUENCIES, COUNTY_SUMMARIES, FINE_AREAS, all_known_localities,
     county_by_slug, county_fine_areas, constituency_by_slug, selector_data,
@@ -51,13 +70,15 @@ LISTING_UPLOAD_DIR = DATA_DIR / "uploads" / "listings"
 PRIVATE_DOC_DIR = DATA_DIR / "private_documents"
 BRANDING_DIR = DATA_DIR / "uploads" / "branding"
 PROMO_DIR = DATA_DIR / "uploads" / "promotions"
-for directory in (BACKUP_DIR, LISTING_UPLOAD_DIR, PRIVATE_DOC_DIR, BRANDING_DIR, PROMO_DIR):
+SOURCE_LISTING_UPLOAD_DIR = DATA_DIR / "uploads" / "source-listings"
+for directory in (BACKUP_DIR, LISTING_UPLOAD_DIR, PRIVATE_DOC_DIR, BRANDING_DIR, PROMO_DIR, SOURCE_LISTING_UPLOAD_DIR):
     directory.mkdir(parents=True, exist_ok=True)
 
 ADMIN_PATH = "promise212324"  # Fixed private admin entry; do not configure through Render variables.
 ADMIN_ROOT = "/" + ADMIN_PATH
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", str(100 * 1024 * 1024)))
 MAX_FILE_BYTES = int(os.environ.get("MAX_FILE_BYTES", str(12 * 1024 * 1024)))
+MAX_LISTING_IMAGES = 12
 ALLOWED_IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "webp"}
 ALLOWED_DOC_EXTENSIONS = {"jpg", "jpeg", "png", "webp", "pdf"}
 
@@ -93,9 +114,11 @@ app.secret_key = load_secret_key()
 DEFAULT_SETTINGS = {
     "site_name": "PataMahali",
     "tagline": "Find the right place.",
-    "site_description": "Find verified homes, stays, shops, warehouses and property with clearer information and accountable listings.",
-    "brand_primary": "#102641",
-    "brand_accent": "#C8A45D",
+    "site_description": "House hunting in Kenya made easier: find houses, bedsitters and apartments for rent, homes for sale, land and plots, shops, offices, warehouses and short stays across all 47 counties. Search by county, constituency, ward and neighbourhood on PataMahali.",
+    "brand_primary": "#6A1B35",
+    "brand_accent": "#D6A7B3",
+    "public_theme": "signature",
+    "github_backup_enabled": "0",
     "site_logo": "",
     "show_landing_qr_enabled": "1",
     "show_visitor_counter_enabled": "1",
@@ -141,8 +164,8 @@ DEFAULT_SETTINGS = {
     "boost_fee_vvip": "2500",
     "boost_duration_days_vip": "7",
     "boost_duration_days_vvip": "14",
-    "listing_expiry_days": "14",
-    "public_base_url": os.environ.get("PUBLIC_BASE_URL", ""),
+    "listing_expiry_days": "30",
+    "public_base_url": os.environ.get("PUBLIC_BASE_URL", "https://trorinovationstech.co.ke"),
     "terms_notice": "Never pay a deposit before independently confirming the property and the person receiving payment.",
 }
 
@@ -155,6 +178,93 @@ CATEGORY_META = {
     "property_sale": {"label": "Property for sale", "short": "For sale", "description": "Homes, buildings and investment property for sale.", "fee": "fee_property_sale", "types": ["House for sale", "Apartment for sale", "Commercial building", "Apartment block", "Mixed-use property", "Other property"]},
 }
 PRICE_PERIODS = ["per month", "per night", "per day", "per year", "total price", "per square foot"]
+
+# Human-readable search intent hubs. Each page combines a real category with the
+# existing Kenya location hierarchy; pages without live matches are kept out of
+# the index until there is useful inventory, rather than manufacturing fake listings.
+SEO_CATEGORY_PAGES = {
+    "homes-for-rent": {"category": "residential", "label": "Houses and Homes for Rent", "short": "Rentals", "description": "Start house hunting in Kenya: search houses to rent, rooms to let, bedsitters, studio flats, apartments, furnished rentals and family homes. Narrow by county, constituency, ward, estate and neighbourhood, then compare real listing details and asking prices."},
+    "hotels-and-short-stays": {"category": "short_stay", "label": "Hotels, BnBs and Short Stays", "short": "Hotels & stays", "description": "Find hotel rooms, guest houses, holiday homes, BnBs and serviced apartments across Kenya. Explore locations and review real listing details before contacting a host."},
+    "shops-and-commercial-property": {"category": "commercial", "label": "Shops, Offices and Commercial Property", "short": "Commercial space", "description": "Search shops, stalls, offices, showrooms, restaurants and other business premises across Kenya. Refine by county, constituency and exact local area."},
+    "warehouses-and-godowns": {"category": "industrial", "label": "Warehouses, Godowns and Industrial Space", "short": "Industrial space", "description": "Explore warehouses, godowns, storage units, industrial yards, workshops and logistics facilities in Kenya. Compare location, floor area, access and asking price."},
+    "land-and-plots-for-sale": {"category": "land_sale", "label": "Land and Plots for Sale", "short": "Land & plots", "description": "Find land for sale in Kenya, buy a plot, or compare residential plots, agricultural or farm land, commercial plots and industrial land. Narrow by county, constituency, ward, estate or neighbourhood, and check location and ownership information before paying."},
+    "houses-and-property-for-sale": {"category": "property_sale", "label": "Houses, Apartments and Property for Sale", "short": "Property for sale", "description": "Find a house to buy in Kenya, compare homes for sale, flats, apartments, apartment blocks, commercial buildings and investment property. Search by county, constituency, ward and neighbourhood, and compare the details supplied by each advertiser."},
+}
+# Indicative planning ranges for a new website/app request. These are estimates,
+# not binding quotes; the final scope and price are confirmed with the requester.
+SITE_BUILD_TYPES = {
+    "business-website": {"label": "Business website", "min": 10000, "max": 20000},
+    "online-store": {"label": "Online shop / e-commerce", "min": 22000, "max": 45000},
+    "product-catalogue": {"label": "Product or service catalogue", "min": 15000, "max": 30000},
+    "directory": {"label": "Business or service directory", "min": 25000, "max": 55000},
+    "marketplace": {"label": "Online marketplace", "min": 45000, "max": 90000},
+    "booking-platform": {"label": "Booking or reservations website", "min": 30000, "max": 65000},
+    "web-app": {"label": "Web application / portal", "min": 35000, "max": 75000},
+    "mobile-app": {"label": "Mobile application", "min": 50000, "max": 110000},
+    "redesign": {"label": "Redesign an existing site", "min": 8000, "max": 22000},
+    "automation": {"label": "Business automation / integrations", "min": 15000, "max": 40000},
+    "seo": {"label": "SEO and search visibility", "min": 10000, "max": 30000},
+    "other": {"label": "Something else", "min": 10000, "max": 40000},
+}
+SITE_BUILD_PAGE_RANGES = {
+    "1-5": (0, 0), "6-10": (4000, 8000),
+    "11-20": (10000, 20000), "21+": (20000, 35000),
+}
+SITE_BUILD_COMPLEXITY = {
+    "basic": (0, 0), "standard": (6000, 12000), "advanced": (15000, 30000),
+}
+SITE_BUILD_CONTENT = {
+    "ready": (0, 0), "some-help": (2500, 6000), "need-help": (5000, 12000),
+}
+SITE_BUILD_TIMELINE = {"flexible": 1.0, "normal": 1.05, "urgent": 1.2}
+SITE_BUILD_FEATURES = {
+    "payments": {"label": "Online payments / M-PESA", "min": 5000, "max": 12000},
+    "accounts": {"label": "Customer or member accounts", "min": 4000, "max": 9000},
+    "catalogue": {"label": "Product, service or property catalogue", "min": 4000, "max": 10000},
+    "booking": {"label": "Bookings and appointments", "min": 5000, "max": 12000},
+    "inventory": {"label": "Inventory / stock management", "min": 6000, "max": 14000},
+    "delivery": {"label": "Delivery, dispatch or tracking", "min": 5000, "max": 12000},
+    "maps": {"label": "Maps and location search", "min": 2500, "max": 6000},
+    "dashboard": {"label": "Admin dashboard and reports", "min": 5000, "max": 12000},
+    "whatsapp": {"label": "WhatsApp / email notifications", "min": 2000, "max": 5000},
+}
+TOROR_NETWORK_LINKS = [
+    {"label": "Travel, tours & group retreats", "description": "Travel planning, experiences and events", "url": "https://travel.trorinovationstech.co.ke/"},
+    {"label": "OEdge rides & delivery", "description": "Rides, moving, delivery and errands", "url": "https://oedge.onrender.com/services"},
+    {"label": "TRT furniture & interiors", "description": "Furniture, lighting and home interiors", "url": "https://trt-isfa.onrender.com/"},
+    {"label": "Luxhari fashion", "description": "Fashion, modelling and accessories", "url": "https://luxhari.onrender.com/"},
+    {"label": "Denmart online supermarket", "description": "Groceries, drinks and household shopping", "url": "https://denmart.co.ke/"},
+    {"label": "Toror apps & downloads", "description": "Android applications and digital releases", "url": "https://apps.trorinovationstech.co.ke/"},
+    {"label": "Barcode tools", "description": "Barcode and product-data tools", "url": "https://barcode.trorinovationstech.co.ke/"},
+]
+
+def calculate_site_build_estimate(form):
+    """Recalculate the indicative estimate server-side; never trust browser totals."""
+    project_type = str(form.get("project_type", "business-website")).strip()
+    project = SITE_BUILD_TYPES.get(project_type, SITE_BUILD_TYPES["other"])
+    low, high = project["min"], project["max"]
+    page_low, page_high = SITE_BUILD_PAGE_RANGES.get(str(form.get("pages_count", "1-5")), (0, 0))
+    level_low, level_high = SITE_BUILD_COMPLEXITY.get(str(form.get("complexity", "basic")), (0, 0))
+    content_low, content_high = SITE_BUILD_CONTENT.get(str(form.get("content_status", "ready")), (0, 0))
+    low += page_low + level_low + content_low
+    high += page_high + level_high + content_high
+    selected_features = set(form.getlist("features") if hasattr(form, "getlist") else form.get("features", []))
+    for feature in selected_features:
+        config = SITE_BUILD_FEATURES.get(str(feature))
+        if config:
+            low += config["min"]
+            high += config["max"]
+    multiplier = SITE_BUILD_TIMELINE.get(str(form.get("timeline", "flexible")), 1.0)
+    low = int(round(low * multiplier / 500) * 500)
+    high = int(round(high * multiplier / 500) * 500)
+    return max(0, low), max(low, high)
+
+RECOVERY_QUESTIONS = (
+    "What was the name of your first school?",
+    "What town or village did you grow up in?",
+    "What was the name of your first employer?",
+    "What is your private recovery phrase?",
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (
@@ -179,7 +289,10 @@ CREATE TABLE IF NOT EXISTS users (
     verified INTEGER NOT NULL DEFAULT 0,
     suspended INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
-    last_login TEXT NOT NULL DEFAULT ''
+    last_login TEXT NOT NULL DEFAULT '',
+    recovery_question TEXT NOT NULL DEFAULT '',
+    recovery_answer_hash TEXT NOT NULL DEFAULT '',
+    recovery_updated_at TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS listings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -218,6 +331,14 @@ CREATE TABLE IF NOT EXISTS listings (
     posted_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     last_confirmed_at TEXT NOT NULL DEFAULT '',
+    expires_at TEXT NOT NULL DEFAULT '',
+    renewal_payment_status TEXT NOT NULL DEFAULT 'none',
+    renewal_payment_reference TEXT NOT NULL DEFAULT '',
+    renewal_submitted_at TEXT NOT NULL DEFAULT '',
+    renewal_count INTEGER NOT NULL DEFAULT 0,
+    archived_at TEXT NOT NULL DEFAULT '',
+    is_sample INTEGER NOT NULL DEFAULT 0,
+    admin_rank INTEGER NOT NULL DEFAULT 0,
     views INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY(owner_id) REFERENCES users(id)
 );
@@ -337,6 +458,83 @@ CREATE INDEX IF NOT EXISTS idx_listings_public ON listings(status, approval_stat
 CREATE INDEX IF NOT EXISTS idx_listings_owner ON listings(owner_id, posted_at);
 CREATE INDEX IF NOT EXISTS idx_interests_listing ON interests(listing_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_visitor_events_time ON visitor_events(created_at);
+CREATE TABLE IF NOT EXISTS site_errors (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    status_code INTEGER NOT NULL DEFAULT 500,
+    method TEXT NOT NULL DEFAULT '',
+    path TEXT NOT NULL DEFAULT '',
+    endpoint TEXT NOT NULL DEFAULT '',
+    details TEXT NOT NULL DEFAULT '',
+    user_id INTEGER,
+    user_agent TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    resolved_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_site_errors_status ON site_errors(status, created_at);
+CREATE TABLE IF NOT EXISTS site_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reviewer_id INTEGER NOT NULL UNIQUE,
+    stars INTEGER NOT NULL CHECK(stars BETWEEN 1 AND 5),
+    review TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(reviewer_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_site_reviews_time ON site_reviews(created_at);
+CREATE TABLE IF NOT EXISTS site_build_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    email TEXT NOT NULL DEFAULT '',
+    business_name TEXT NOT NULL DEFAULT '',
+    location TEXT NOT NULL DEFAULT '',
+    project_type TEXT NOT NULL,
+    pages_count TEXT NOT NULL DEFAULT '1-5',
+    complexity TEXT NOT NULL DEFAULT 'basic',
+    features_json TEXT NOT NULL DEFAULT '[]',
+    content_status TEXT NOT NULL DEFAULT 'ready',
+    domain_status TEXT NOT NULL DEFAULT 'not-sure',
+    timeline TEXT NOT NULL DEFAULT 'flexible',
+    budget_range TEXT NOT NULL DEFAULT 'not-sure',
+    project_summary TEXT NOT NULL,
+    estimated_min INTEGER NOT NULL DEFAULT 0,
+    estimated_max INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'New',
+    admin_note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_site_build_requests_status ON site_build_requests(status, created_at);
+CREATE TABLE IF NOT EXISTS source_listings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_key TEXT NOT NULL UNIQUE,
+    category TEXT NOT NULL DEFAULT 'residential',
+    property_type TEXT NOT NULL DEFAULT 'Other home',
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    price_amount REAL NOT NULL DEFAULT 0,
+    price_period TEXT NOT NULL DEFAULT 'per month',
+    bedrooms INTEGER,
+    bathrooms INTEGER,
+    floor_area TEXT NOT NULL DEFAULT '',
+    location_name TEXT NOT NULL,
+    county TEXT NOT NULL DEFAULT '',
+    local_area TEXT NOT NULL DEFAULT '',
+    image_url TEXT NOT NULL DEFAULT '',
+    source_url TEXT NOT NULL,
+    source_name TEXT NOT NULL,
+    advertiser TEXT NOT NULL DEFAULT '',
+    source_reference TEXT NOT NULL DEFAULT '',
+    source_added_at TEXT NOT NULL DEFAULT '',
+    source_checked_at TEXT NOT NULL DEFAULT '',
+    gallery_images TEXT NOT NULL DEFAULT '[]',
+    unit_options TEXT NOT NULL DEFAULT '[]',
+    active INTEGER NOT NULL DEFAULT 1,
+    display_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_source_listings_public ON source_listings(active, category, county, local_area, price_amount);
 """
 
 
@@ -361,6 +559,9 @@ def init_db() -> None:
                 "contact_preference": "TEXT NOT NULL DEFAULT 'whatsapp'",
                 "website_url": "TEXT NOT NULL DEFAULT ''",
                 "social_url": "TEXT NOT NULL DEFAULT ''",
+                "recovery_question": "TEXT NOT NULL DEFAULT ''",
+                "recovery_answer_hash": "TEXT NOT NULL DEFAULT ''",
+                "recovery_updated_at": "TEXT NOT NULL DEFAULT ''",
             },
             "listings": {
                 "water_quality": "TEXT NOT NULL DEFAULT ''",
@@ -370,6 +571,18 @@ def init_db() -> None:
                 "local_area": "TEXT NOT NULL DEFAULT ''",
                 "external_url": "TEXT NOT NULL DEFAULT ''",
                 "boost_tier": "TEXT NOT NULL DEFAULT ''",
+                "expires_at": "TEXT NOT NULL DEFAULT ''",
+                "renewal_payment_status": "TEXT NOT NULL DEFAULT 'none'",
+                "renewal_payment_reference": "TEXT NOT NULL DEFAULT ''",
+                "renewal_submitted_at": "TEXT NOT NULL DEFAULT ''",
+                "renewal_count": "INTEGER NOT NULL DEFAULT 0",
+                "archived_at": "TEXT NOT NULL DEFAULT ''",
+                "is_sample": "INTEGER NOT NULL DEFAULT 0",
+                "admin_rank": "INTEGER NOT NULL DEFAULT 0",
+            },
+            "source_listings": {
+                "gallery_images": "TEXT NOT NULL DEFAULT '[]'",
+                "unit_options": "TEXT NOT NULL DEFAULT '[]'",
             },
             "visitor_sessions": {
                 "visit_count": "INTEGER NOT NULL DEFAULT 1",
@@ -385,11 +598,95 @@ def init_db() -> None:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (key, str(value)))
-        # Migrate away from the old third-party property discovery feed. These records
-        # contained external source URLs, remote image URLs and copied indicative prices.
-        conn.execute("DELETE FROM market_discoveries")
+        # Remove only the fictional sample rows created by the previous pilot
+        # under its private, reserved demo-owner email. Do not touch any real
+        # owner's listings or any rows from any other account.
+        demo_cleanup_flag = conn.execute("SELECT value FROM settings WHERE key='previous_demo_pilot_cleanup'").fetchone()
+        if not demo_cleanup_flag or demo_cleanup_flag[0] != "1":
+            demo_owner = conn.execute(
+                "SELECT id FROM users WHERE email='patamahali-demo-owner@example.invalid'"
+            ).fetchone()
+            if demo_owner:
+                demo_ids = [r[0] for r in conn.execute(
+                    "SELECT id FROM listings WHERE owner_id=? AND COALESCE(is_sample,0)=1",
+                    (demo_owner[0],)
+                ).fetchall()]
+                if demo_ids:
+                    marks = ",".join("?" for _ in demo_ids)
+                    for child_table in ("interests", "reports", "ratings", "boost_requests"):
+                        conn.execute(f"DELETE FROM {child_table} WHERE listing_id IN ({marks})", tuple(demo_ids))
+                    conn.execute(f"DELETE FROM listings WHERE id IN ({marks})", tuple(demo_ids))
+                conn.execute(
+                    "DELETE FROM users WHERE id=? AND NOT EXISTS(SELECT 1 FROM listings WHERE owner_id=?) AND NOT EXISTS(SELECT 1 FROM visitor_sessions WHERE user_id=?)",
+                    (demo_owner[0], demo_owner[0], demo_owner[0])
+                )
+            conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('previous_demo_pilot_cleanup','1')")
+
+        # Additive, separately managed public-source inventory. Per-advert seed
+        # markers let us add later batches without recreating an advert that the
+        # admin has already removed.
+        seeded_at = now_iso()
+        for item in SOURCE_PROPERTY_SEEDS:
+            seed_marker = "source_ad_seeded:" + item["source_key"]
+            already_seeded = conn.execute("SELECT value FROM settings WHERE key=?", (seed_marker,)).fetchone()
+            public_description = SOURCE_PUBLIC_DESCRIPTIONS.get(item["source_key"], item["description"])
+            unit_options = SOURCE_UNIT_OPTIONS.get(item["source_key"], [])
+            if already_seeded and already_seeded[0] == "1":
+                # Refresh the visitor-facing wording and known unit choices without
+                # re-creating an advert deliberately deleted by the administrator.
+                conn.execute("UPDATE source_listings SET description=?,unit_options=? WHERE source_key=?",
+                             (public_description, json.dumps(unit_options, ensure_ascii=False), item["source_key"]))
+                continue
+            conn.execute("""INSERT OR IGNORE INTO source_listings(
+                source_key,category,property_type,title,description,price_amount,price_period,
+                bedrooms,bathrooms,floor_area,location_name,county,local_area,image_url,
+                source_url,source_name,advertiser,source_reference,source_added_at,
+                source_checked_at,gallery_images,unit_options,active,display_order,created_at,updated_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)""", (
+                item["source_key"], "residential", item["property_type"], item["title"],
+                public_description, item["price_amount"], item["price_period"],
+                item["bedrooms"], item["bathrooms"], item["floor_area"],
+                item["location_name"], item["county"], item["local_area"], item["image_url"],
+                item["source_url"], item["source_name"], item["advertiser"],
+                item["source_reference"], item["source_added_at"], item["source_checked_at"],
+                "[]", json.dumps(unit_options, ensure_ascii=False),
+                item["display_order"], seeded_at, seeded_at
+            ))
+            conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?, '1')", (seed_marker,))
+        # The prior default was 14 days; switch that default to the requested one-month term.
+        conn.execute("UPDATE settings SET value='30' WHERE key='listing_expiry_days' AND value='14'")
+        # If this database ever held the old Discovery brand, rename only that legacy value.
+        previous_brand = conn.execute("SELECT value FROM settings WHERE key='site_name'").fetchone()
+        if previous_brand and "discovery" in str(previous_brand[0]).casefold():
+            conn.execute("UPDATE settings SET value='PataMahali' WHERE key='site_name'")
+            conn.execute("UPDATE settings SET value='Find the right place.' WHERE key='tagline'")
+            # Stop displaying an old-branded uploaded logo but keep its file in storage for recovery.
+            conn.execute("UPDATE settings SET value='' WHERE key='site_logo'")
+        conn.execute("UPDATE settings SET value=? WHERE key='site_description' AND (value='' OR value LIKE '%Find verified homes, stays%')", (DEFAULT_SETTINGS['site_description'],))
+        conn.execute("UPDATE settings SET value='https://trorinovationstech.co.ke' WHERE key='public_base_url' AND (value='' OR lower(value) LIKE '%discovery%')")
+        # Give every existing listing a one-month lifecycle without deleting user data.
+        try:
+            lifecycle_days = max(1, min(365, int(conn.execute("SELECT value FROM settings WHERE key='listing_expiry_days'").fetchone()[0])))
+        except (TypeError, ValueError, IndexError):
+            lifecycle_days = 30
+        lifecycle_rows = conn.execute("SELECT id,status,posted_at,last_confirmed_at,expires_at FROM listings WHERE expires_at IS NULL OR expires_at='' ").fetchall()
+        migration_now = datetime.now(timezone.utc).replace(microsecond=0)
+        for listing_row in lifecycle_rows:
+            anchor_text = (listing_row["last_confirmed_at"] or listing_row["posted_at"] or "").strip()
+            try:
+                anchor = datetime.fromisoformat(anchor_text)
+                if anchor.tzinfo is None:
+                    anchor = anchor.replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                anchor = migration_now
+            expiry = (anchor + timedelta(days=lifecycle_days)).astimezone(timezone.utc).replace(microsecond=0).isoformat()
+            state = "expired" if listing_row["status"] == "available" and expiry <= migration_now.isoformat() else listing_row["status"]
+            conn.execute("UPDATE listings SET expires_at=?,status=?,updated_at=CASE WHEN ?='expired' THEN ? ELSE updated_at END WHERE id=?",
+                         (expiry, state, state, migration_now.isoformat(), listing_row["id"]))
+        # Turn off the old external property feed without deleting its historical records.
+        # These records remain private to the admin and can be recovered from backups, but
+        # are not shown to visitors or added to the public search index.
         conn.execute("UPDATE settings SET value='0' WHERE key='market_discoveries_enabled'")
-        # External-source discovery ads are intentionally not seeded or shown publicly.
         old_brand = conn.execute("SELECT value FROM settings WHERE key='brand_primary'").fetchone()
         if old_brand and old_brand[0].strip().lower() in {"#176b4d", "#223a63", "#283a62", "#303030"}:
             conn.execute("UPDATE settings SET value='#102641' WHERE key='brand_primary'")
@@ -415,6 +712,10 @@ def init_db() -> None:
                 print(f"Username: {username}")
                 print(f"Password (copy now; stored as a hash): {password}")
                 print("Set ADMIN_USERNAME and ADMIN_PASSWORD in Render environment variables and keep these credentials private.\n")
+
+        # Do not seed pretend property records or generic demonstration photos.
+        # The homepage photo galleries are discovery imagery only; public inventory
+        # must come from real owner submissions that pass the existing approval rules.
         conn.execute("PRAGMA journal_mode = WAL")
 
 
@@ -434,6 +735,37 @@ def create_db_snapshot(destination: Path) -> Path:
     finally:
         source.close()
     return destination
+
+
+def create_full_backup_archive(destination: Path) -> Path:
+    """Create a portable ZIP of the database and uploaded property/account media."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    snapshot = destination.with_name(f".snapshot-{uuid.uuid4().hex}.sqlite3")
+    try:
+        create_db_snapshot(snapshot)
+        with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            archive.write(snapshot, "database/patamahali.sqlite3")
+            for folder in (LISTING_UPLOAD_DIR, PRIVATE_DOC_DIR, BRANDING_DIR, PROMO_DIR, SOURCE_LISTING_UPLOAD_DIR):
+                if not folder.exists():
+                    continue
+                for file_path in folder.rglob("*"):
+                    if file_path.is_file():
+                        archive.write(file_path, file_path.relative_to(DATA_DIR).as_posix())
+            manifest = (
+                "PataMahali full recovery archive\n"
+                f"Created: {now_iso()}\n"
+                "Contents: database/patamahali.sqlite3 plus uploads/listings, uploads/branding, "
+                "uploads/promotions, and private_documents.\n"
+                "Security note: this archive may contain personal data, identity documents, and account records. "
+                "Keep it in a private, encrypted location.\n"
+                "Restore note: first make a fresh backup of the destination. Move database/patamahali.sqlite3 to "
+                "DATA_DIR/patamahali.sqlite3, then restore uploads/listings, uploads/source-listings, uploads/branding, uploads/promotions, "
+                "and private_documents to the same relative paths under DATA_DIR. Run application migrations after restoring.\n"
+            )
+            archive.writestr("RECOVERY-README.txt", manifest)
+        return destination
+    finally:
+        snapshot.unlink(missing_ok=True)
 
 
 def maybe_daily_backup() -> None:
@@ -537,11 +869,15 @@ def prepare_request():
         supplied = request.form.get("csrf_token", "") or request.headers.get("X-CSRFToken", "")
         if not expected or not supplied or not secrets.compare_digest(expected, supplied):
             abort(400, description="Your form session expired. Refresh the page and try again.")
-    if request.endpoint not in {"static", "manifest", "service_worker", "icon_svg", "robots_txt", "sitemap_xml", "qr_platform", "promo_media"}:
+    if request.endpoint not in {"static", "manifest", "service_worker", "icon_svg", "favicon", "robots_txt", "sitemap_xml", "qr_platform", "promo_media"}:
         try:
             maybe_daily_backup()
         except Exception:
             pass
+        try:
+            expire_due_listings()
+        except Exception as exc:
+            print(f"WARNING: listing expiry sweep failed: {exc}")
 
 
 def audit(action: str, target_type: str = "", target_id: str | int = "", details: str = "") -> None:
@@ -671,8 +1007,49 @@ def is_competitor_property_portal_url(value: str) -> bool:
 
 
 def public_base() -> str:
-    configured = safe_external_url(setting("public_base_url", "") or os.environ.get("PUBLIC_BASE_URL", ""))
+    # Deployment environment is authoritative so canonical links stay on the desired domain,
+    # even if an older database contains an obsolete public_base_url setting.
+    configured = safe_external_url(os.environ.get("PUBLIC_BASE_URL", "") or setting("public_base_url", "") or "https://trorinovationstech.co.ke")
     return configured.rstrip("/") if configured else request.url_root.rstrip("/")
+
+
+def listing_lifecycle_days() -> int:
+    try:
+        return max(1, min(365, int(setting("listing_expiry_days", "30"))))
+    except (TypeError, ValueError):
+        return 30
+
+
+def expiry_days_remaining(value: str | None):
+    if not value:
+        return None
+    try:
+        due = datetime.fromisoformat(value)
+        if due.tzinfo is None:
+            due = due.replace(tzinfo=timezone.utc)
+        return math.ceil((due - datetime.now(timezone.utc)).total_seconds() / 86400)
+    except (TypeError, ValueError):
+        return None
+
+
+def normalized_recovery_answer(value: str) -> str:
+    return " ".join((value or "").strip().casefold().split())[:160]
+
+
+def expire_due_listings() -> None:
+    """Take expired adverts out of public search while retaining their history and media."""
+    now = now_iso()
+    db = get_db()
+    changed = db.execute(
+        "UPDATE listings SET status='expired',updated_at=? WHERE status='available' AND expires_at<>'' AND expires_at<=?",
+        (now, now),
+    ).rowcount
+    if changed:
+        print(f"PataMahali: {changed} expired listing(s) hidden from public search; records retained.")
+    # After a 7-day renewal grace period, move unrenewed expiry records to a private archive.
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).replace(microsecond=0).isoformat()
+    db.execute("UPDATE listings SET status='archived',archived_at=CASE WHEN archived_at='' THEN ? ELSE archived_at END,updated_at=? WHERE status='expired' AND expires_at<>'' AND expires_at<=? AND renewal_payment_status<>'submitted'",
+               (now, now, cutoff))
 
 
 def fee_for_category(category: str) -> float:
@@ -691,20 +1068,19 @@ def listing_images(row) -> list[str]:
 
 
 def freshness_threshold() -> str:
-    try:
-        days = max(1, min(365, int(setting("listing_expiry_days", "14"))))
-    except ValueError:
-        days = 14
-    return (datetime.now(timezone.utc) - timedelta(days=days)).replace(microsecond=0).isoformat()
+    # Kept for compatibility with any older local integrations; expiry is now
+    # controlled by the explicit expires_at field instead of a 14-day heartbeat.
+    return (datetime.now(timezone.utc) - timedelta(days=listing_lifecycle_days())).replace(microsecond=0).isoformat()
 
 
 def is_public_listing(row) -> bool:
     if not row:
         return False
     owner = get_db().execute("SELECT verified,suspended FROM users WHERE id=?", (row["owner_id"],)).fetchone()
-    confirmed = row["last_confirmed_at"] if "last_confirmed_at" in row.keys() else ""
-    fresh = bool(confirmed and confirmed >= freshness_threshold())
-    return bool(owner and owner["verified"] and not owner["suspended"] and row["payment_status"] == "paid" and row["approval_status"] == "approved" and row["property_verified"] and row["status"] == "available" and fresh)
+    expiry = row["expires_at"] if "expires_at" in row.keys() else ""
+    still_in_term = bool(expiry and expiry > now_iso())
+    sample = bool("is_sample" in row.keys() and row["is_sample"])
+    return bool(owner and not sample and not owner["suspended"] and row["payment_status"] == "paid" and row["approval_status"] == "approved" and row["status"] == "available" and still_in_term and owner["verified"] and row["property_verified"])
 
 
 def log_event(event_type: str, path: str, details: str = "") -> None:
@@ -744,9 +1120,25 @@ def record_page_view(response):
     response.headers.setdefault("Permissions-Policy", "geolocation=(self), camera=(), microphone=()")
     if request.path.startswith(("/manage-admin", ADMIN_ROOT, "/partner/", "/login", "/join")):
         response.headers["Cache-Control"] = "no-store"
-    if request.method == "GET" and response.status_code < 400 and request.endpoint not in {
-        "static", "manifest", "service_worker", "icon_svg", "robots_txt", "sitemap_xml", "qr_platform", "listing_qr", "promo_media"
-    }:
+    admin_root_path = ADMIN_ROOT.rstrip("/") or "/"
+    is_admin_traffic = (
+        request.path == admin_root_path
+        or request.path.startswith(admin_root_path + "/")
+        or request.path == "/manage-admin"
+        or request.path.startswith("/manage-admin/")
+    )
+    # Authentication-only pages should not appear in search results. Keep these
+    # URLs crawlable so search engines can read this header; robots.txt is not
+    # an access-control mechanism and would prevent crawlers from seeing noindex.
+    is_private_account_traffic = (
+        is_admin_traffic
+        or request.path.startswith(("/partner/", "/login", "/join"))
+    )
+    if is_private_account_traffic:
+        response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+    if (not is_admin_traffic and request.method == "GET" and response.status_code < 400 and request.endpoint not in {
+        "static", "manifest", "service_worker", "icon_svg", "favicon", "robots_txt", "sitemap_xml", "qr_platform", "listing_qr", "promo_media"
+    }):
         try:
             user = get_current_user()
             visitor_key = current_visitor_key()
@@ -795,7 +1187,7 @@ def record_page_view(response):
     # Retain an anonymous first-party visitor key for 180 days so repeat visits
     # from this browser do not inflate unique-visitor counts. Cookie is HttpOnly.
     stable_key = current_visitor_key()
-    if stable_key:
+    if stable_key and not is_admin_traffic:
         response.set_cookie(
             "pm_visitor", stable_key, max_age=180 * 24 * 60 * 60,
             httponly=True, secure=request.is_secure, samesite="Lax", path="/"
@@ -829,6 +1221,15 @@ def safe_video_embed_url(value: str) -> str:
     return ""
 
 
+def _safe_admin_error_count():
+    try:
+        user = get_current_user()
+        if user and user["role"] == "admin":
+            return int(get_db().execute("SELECT COUNT(*) FROM site_errors WHERE status='open'").fetchone()[0])
+    except Exception:
+        pass
+    return 0
+
 @app.context_processor
 def inject_globals():
     user = get_current_user()
@@ -849,18 +1250,29 @@ def inject_globals():
     return {
         "site_settings": settings,
         "header_resource_links": header_resource_links,
+        "header_popular_categories": [] if request.endpoint == "index" or (request.endpoint or "").startswith("admin_") else popular_category_buttons(4),
         "promo_embed_url": safe_video_embed_url(settings.get("promo_video_url", "")),
         "is_competitor_property_portal_url": is_competitor_property_portal_url,
         "current_user": user,
         "csrf_field": csrf_field,
         "listing_images": listing_images,
         "category_meta": CATEGORY_META,
+        "seo_category_pages": SEO_CATEGORY_PAGES,
+        "toror_network_links": TOROR_NETWORK_LINKS,
+        "site_build_request_count": (get_db().execute("SELECT COUNT(*) FROM site_build_requests WHERE status IN ('New','Reviewing')").fetchone()[0] if request.endpoint and request.endpoint.startswith("admin_") else 0),
+        "public_base": public_base,
         "public_categories": enabled_categories,
         "money": money,
+        "fee_for_category": fee_for_category,
+        "expiry_days_remaining": expiry_days_remaining,
+        "recovery_questions": RECOVERY_QUESTIONS,
         "admin_root": ADMIN_ROOT,
         "current_year": datetime.now().year,
         "current_date": datetime.now(timezone.utc).date().isoformat(),
         "storage_warning": bool(os.environ.get("RENDER_SERVICE_ID") or os.environ.get("RENDER")) and DATA_DIR.resolve() == (BASE_DIR / "instance").resolve(),
+        "admin_error_count": _safe_admin_error_count(),
+        "site_rating_average": get_db().execute("SELECT ROUND(AVG(stars),1) FROM site_reviews").fetchone()[0] or 0,
+        "site_rating_count": get_db().execute("SELECT COUNT(*) FROM site_reviews").fetchone()[0],
         "place_selector_data": selector_data(),
         "slugify": slugify,
     }
@@ -918,14 +1330,17 @@ def public_listings(where: str = "", params: tuple = (), limit: int = 100):
                (SELECT COUNT(*) FROM ratings r WHERE r.listing_id=l.id) AS rating_count
         FROM listings l JOIN users u ON u.id=l.owner_id
         WHERE l.status='available' AND l.approval_status='approved' AND l.payment_status='paid'
-          AND l.property_verified=1 AND u.verified=1 AND u.suspended=0
+          AND u.suspended=0
+          AND COALESCE(l.is_sample,0)=0 AND l.property_verified=1 AND u.verified=1
     """
     if where:
         sql += " AND " + where
-    sql += " AND l.last_confirmed_at >= ?"
-    sql += " ORDER BY CASE WHEN l.featured_until > ? AND lower(l.boost_tier)='vvip' THEN 0 WHEN l.featured_until > ? AND lower(l.boost_tier)='vip' THEN 1 WHEN l.featured_until > ? THEN 2 ELSE 3 END, l.posted_at DESC LIMIT ?"
+    sql += " AND l.expires_at <> '' AND l.expires_at > ?"
+    sql += """ ORDER BY CASE WHEN COALESCE(l.admin_rank,0)>0 THEN 0 ELSE 1 END,
+                 CASE WHEN l.featured_until > ? AND lower(l.boost_tier)='vvip' THEN 0 WHEN l.featured_until > ? AND lower(l.boost_tier)='vip' THEN 1 WHEN l.featured_until > ? THEN 2 ELSE 3 END,
+                 CASE WHEN COALESCE(l.is_sample,0)=1 THEN 1 ELSE 0 END, RANDOM(), l.posted_at DESC LIMIT ?"""
     now = now_iso()
-    return get_db().execute(sql, (*params, freshness_threshold(), now, now, now, limit)).fetchall()
+    return get_db().execute(sql, (*params, now, now, now, now, limit)).fetchall()
 
 
 def haversine_km(lat1, lon1, lat2, lon2):
@@ -936,12 +1351,139 @@ def haversine_km(lat1, lon1, lat2, lon2):
     return radius * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
+def popular_category_buttons(limit: int = 4):
+    """Rank the four top shortcuts by recorded category/type searches."""
+    enabled = visible_categories()
+    fallback_order = ["residential", "hotels", "short_stay", "land_sale", "property_sale", "commercial", "industrial"]
+    definitions = {
+        "residential": {"label": "Rentals", "url": url_for("homes", category="residential")},
+        "hotels": {"label": "Hotels", "url": url_for("homes", category="short_stay", type="Hotel room")},
+        "short_stay": {"label": "Airbnb & stays", "url": url_for("homes", category="short_stay")},
+        "land_sale": {"label": "Land & plots", "url": url_for("homes", category="land_sale")},
+        "property_sale": {"label": "Homes for sale", "url": url_for("homes", category="property_sale")},
+        "commercial": {"label": "Shops & offices", "url": url_for("homes", category="commercial")},
+        "industrial": {"label": "Warehouses", "url": url_for("homes", category="industrial")},
+    }
+    available = []
+    for key in fallback_order:
+        base_key = "short_stay" if key == "hotels" else key
+        if base_key in enabled:
+            available.append(key)
+    counts = Counter()
+    rows = get_db().execute(
+        "SELECT details FROM visitor_events WHERE event_type='property_search' ORDER BY id DESC LIMIT 1000"
+    ).fetchall()
+    for row in rows:
+        try:
+            details = json.loads(row["details"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        category = str(details.get("category", "")).strip()
+        property_type = str(details.get("type", "")).strip().casefold()
+        query_text = str(details.get("q", "")).casefold()
+        if category == "short_stay":
+            key = "hotels" if property_type == "hotel room" or "hotel" in query_text else "short_stay"
+        else:
+            key = category
+        if key in definitions:
+            counts[key] += 1
+    ranked = sorted(available, key=lambda key: (-counts.get(key, 0), fallback_order.index(key)))
+    return [{"key": key, "label": definitions[key]["label"], "url": definitions[key]["url"], "searches": counts.get(key, 0)} for key in ranked[:max(1, min(int(limit), 4))]]
+
+
+
+PREVIEW_AREA_GUIDES = [
+    ("Kawangware, Nairobi", "Bedsitter / single room"),
+    ("Githurai 45, Nairobi", "Bedsitter or studio"),
+    ("Pipeline, Embakasi, Nairobi", "Apartment rental"),
+    ("Umoja, Nairobi", "One-bedroom flat"),
+    ("Kayole, Nairobi", "Family apartment"),
+    ("Kahawa West, Nairobi", "Bedsitter or studio"),
+    ("Zimmerman, Nairobi", "Apartment rental"),
+    ("Kasarani, Nairobi", "One-bedroom flat"),
+    ("Roysambu, Nairobi", "Apartment rental"),
+    ("Ruiru, Kiambu", "Family home / apartment"),
+    ("Thika, Kiambu", "Bedsitter or one-bedroom"),
+    ("Kitengela, Kajiado", "Apartment or maisonette"),
+    ("Ongata Rongai, Kajiado", "Apartment rental"),
+    ("Mlolongo, Machakos", "Apartment rental"),
+    ("Syokimau, Machakos", "Family apartment"),
+    ("Nakuru, Nakuru", "Apartment or family home"),
+    ("Kisumu, Kisumu", "Apartment or family home"),
+    ("Mombasa, Mombasa", "Apartment or coastal home"),
+    ("Bamburi, Mombasa", "Apartment rental"),
+    ("Changamwe, Mombasa", "Bedsitter or apartment"),
+]
+PREVIEW_TITLES = {
+    "residential": ["Bedsitter-style rental", "Single-room rental", "Studio apartment", "One-bedroom flat", "Two-bedroom apartment", "Apartment block", "Family rental home", "Simple residential house", "Furnished apartment", "Townhouse-style home"],
+    "short_stay": ["Hotel room", "Guest room", "Short-stay apartment", "Furnished stay", "Family room", "Serviced room", "Holiday apartment"],
+    "commercial": ["Street-front shop", "Small business premises", "Retail unit", "Shop with frontage", "Office space", "Commercial unit"],
+    "industrial": ["Warehouse unit", "Godown / storage space", "Industrial yard", "Small workshop", "Commercial storage"],
+    "land_sale": ["Residential plot", "Open land parcel", "Development plot", "Agricultural land", "Commercial plot"],
+    "property_sale": ["Residential property", "Apartment building", "Family house", "Townhouse-style property", "Property for sale"],
+}
+
+def build_discovery_previews(category="residential", property_type="", limit=None, location_filter=""):
+    """Build clearly UNVERIFIED photo previews without inventing live property listings."""
+    section = None
+    if property_type:
+        section = next((item for item in PHOTO_SECTIONS if item["category"] == category and item.get("type") == property_type), None)
+    if section is None:
+        section = next((item for item in PHOTO_SECTIONS if item["category"] == category and not item.get("type")), None)
+    if section is None:
+        section = next((item for item in PHOTO_SECTIONS if item["category"] == category), None)
+    if not section:
+        section = PHOTO_SECTIONS[0]
+    # Rotate discovery photography on every fresh page response so the shelves feel active.
+    # This only changes unverified preview order; real listings keep their ranking.
+    cards = list(section.get("cards", []))
+    random.shuffle(cards)
+    if limit is not None:
+        cards = cards[:limit]
+
+    titles = PREVIEW_TITLES.get(category, PREVIEW_TITLES["residential"])
+    category_areas = {
+        "residential": ["Kahawa West, Nairobi", "Juja, Kiambu", "Embu Town, Embu", "Ruiru, Kiambu", "Huruma, Nairobi", "Thika, Kiambu"],
+        "short_stay": ["Nairobi, Nairobi", "Mombasa, Mombasa", "Kisumu, Kisumu", "Nakuru, Nakuru", "Naivasha, Nakuru", "Eldoret, Uasin Gishu"],
+        "commercial": ["Parklands, Nairobi", "Nairobi CBD, Nairobi", "Eastleigh, Nairobi", "Thika Town, Kiambu", "Kisumu CBD, Kisumu", "Mombasa CBD, Mombasa"],
+        "industrial": ["Athi River, Machakos", "Industrial Area, Nairobi", "Ruiru, Kiambu", "Mombasa Road, Nairobi", "Changamwe, Mombasa"],
+        "land_sale": ["Kamakis, Ruiru, Kiambu", "Juja, Kiambu", "Juja Farm, Juja, Kiambu", "Murera, Ruiru, Kiambu", "Kitengela, Kajiado", "Nakuru, Nakuru"],
+        "property_sale": ["Kasarani, Nairobi", "Kasarani Mwiki, Nairobi", "Syokimau, Machakos", "Ruiru, Kiambu", "Nakuru, Nakuru", "Mombasa, Mombasa"],
+    }
+    results = []
+    for index, source in enumerate(cards):
+        default_area = category_areas.get(category, category_areas["residential"])[index % len(category_areas.get(category, category_areas["residential"]))]
+        title = source.get("title") or source.get("label") or titles[index % len(titles)]
+        area = source.get("area") or default_area
+        local_type = source.get("local_type") or title
+        fallback3 = source.get("fallback3") or {
+            "residential": "/static/img/property-scenes/apartment-building.webp",
+            "short_stay": "/static/img/property-scenes/modern-interior.webp",
+            "commercial": "/static/img/property-scenes/modern-interior.webp",
+            "industrial": "/static/img/property-scenes/apartment-building.webp",
+            "land_sale": "/static/img/property-scenes/residential-land.webp",
+            "property_sale": "/static/img/property-scenes/apartment-building.webp",
+        }.get(category, "/static/img/property-scenes/neighbourhood-hero.webp")
+        results.append({
+            "title": title, "area": area, "local_type": local_type,
+            "label": source.get("label", title), "src": source.get("src", ""),
+            "fallback": source.get("fallback", ""), "fallback2": source.get("fallback2", ""),
+            "fallback3": fallback3, "unverified": True, "category": category,
+        })
+    requested_area = (location_filter or "").strip().casefold()
+    if requested_area:
+        matching = [item for item in results if requested_area in item["area"].casefold()]
+        if matching:
+            results = matching
+    return results
+
+
 @app.route("/")
 def index():
-    focus_order = ["Nairobi", "Kiambu", "Mombasa", "Nakuru", "Kisumu", "Uasin Gishu", "Kajiado", "Machakos", "Kilifi", "Kwale", "Kakamega", "Bungoma"]
-    featured_counties = [{"name": name, "slug": slugify(name), "constituency_count": len(COUNTY_CONSTITUENCIES[name])}
-                         for name in focus_order if name in COUNTY_CONSTITUENCIES]
-    return render_template("index.html", invite_url=public_base() + "/", featured_counties=featured_counties)
+    # Keep the original animated two-action gateway. Property discovery and
+    # category content remain inside /homes; the public SEO signals live in
+    # metadata, the sitemap, and the dedicated indexable pages.
+    return render_template("index.html", invite_url=public_base() + "/")
 
 
 def build_listing_location(form, existing=None):
@@ -1016,6 +1558,100 @@ def _listing_search_text(row) -> str:
     return " ".join(str(row[key] or "") for key in (
         "title", "description", "location_name", "landmarks", "property_type", "amenities", "water_quality", "county", "constituency", "ward", "local_area"
     )) + " " + category_label
+
+
+def source_public_listings(category: str, property_type: str = "", q: str = "", location: str = "",
+                           min_price: str = "", max_price: str = "", min_beds: str = ""):
+    """Return third-party source adverts separately from PataMahali-verified stock."""
+    if category != "residential":
+        return []
+    clauses = ["active=1", "category=?"]
+    params = [category]
+    if property_type:
+        # Keep externally sourced homes aligned with the original finder types.
+        if property_type.casefold() in {"2-bedroom apartment", "two-bedroom apartment"}:
+            clauses.append("bedrooms=2")
+        elif property_type.casefold() == "3+ bedroom house":
+            clauses.append("COALESCE(bedrooms,0)>=3 AND (lower(property_type) LIKE '%house%' OR lower(property_type) LIKE '%townhouse%' OR lower(property_type) LIKE '%maisonette%')")
+        elif property_type.casefold() in {"3-bedroom apartment", "three-bedroom apartment"}:
+            clauses.append("COALESCE(bedrooms,0)=3")
+        elif property_type.casefold() not in {"other home", "other"}:
+            clauses.append("lower(property_type) LIKE ?")
+            params.append(f"%{property_type.casefold()}%")
+    if q:
+        # Normalize hyphens so a search for "2 bedroom" also finds titles such as
+        # "2-Bedroom Apartment" without weakening the rest of the match.
+        normalized_q = q.casefold().replace("-", " ").strip()
+        clauses.append("(replace(lower(title),'-',' ') LIKE ? OR replace(lower(description),'-',' ') LIKE ? OR lower(location_name) LIKE ? OR lower(county) LIKE ? OR lower(local_area) LIKE ? OR lower(advertiser) LIKE ?)")
+        params.extend([f"%{normalized_q}%", f"%{normalized_q}%", f"%{q.casefold()}%", f"%{q.casefold()}%", f"%{q.casefold()}%", f"%{q.casefold()}%"])
+    if location:
+        clauses.append("(lower(location_name) LIKE ? OR lower(county) LIKE ? OR lower(local_area) LIKE ?)")
+        params.extend([f"%{location.casefold()}%"] * 3)
+    if min_price:
+        try:
+            clauses.append("price_amount>=?")
+            params.append(max(0, float(min_price)))
+        except (TypeError, ValueError):
+            pass
+    if max_price:
+        try:
+            clauses.append("price_amount<=?")
+            params.append(max(0, float(max_price)))
+        except (TypeError, ValueError):
+            pass
+    if min_beds:
+        try:
+            clauses.append("COALESCE(bedrooms,0)>=?")
+            params.append(max(0, int(min_beds)))
+        except (TypeError, ValueError):
+            pass
+    sql = "SELECT * FROM source_listings WHERE " + " AND ".join(clauses)
+    sql += " ORDER BY display_order ASC, source_checked_at DESC, id DESC LIMIT 100"
+    return get_db().execute(sql, tuple(params)).fetchall()
+
+
+def source_photo_entries(item):
+    """Return PataMahali gallery entries, with an uploaded exterior before interiors."""
+    try:
+        saved = json.loads(item["gallery_images"] or "[]")
+    except (TypeError, ValueError, KeyError):
+        saved = []
+    saved = [photo for photo in saved if isinstance(photo, dict) and photo.get("file")]
+    exterior = [photo for photo in saved if str(photo.get("label", "")).casefold() == "exterior"]
+    other_saved = [photo for photo in saved if photo not in exterior]
+    entries = []
+    for photo in exterior:
+        entries.append({"src": url_for("source_listing_media", filename=photo["file"]), "label": "Exterior"})
+    if item["image_url"]:
+        entries.append({"src": item["image_url"], "label": "Property photo"})
+    for photo in other_saved:
+        entries.append({"src": url_for("source_listing_media", filename=photo["file"]), "label": photo.get("label") or "Interior"})
+    # Preserve order while removing duplicate URLs.
+    unique, seen = [], set()
+    for photo in entries:
+        if photo["src"] and photo["src"] not in seen:
+            unique.append(photo); seen.add(photo["src"])
+    return unique[:MAX_LISTING_IMAGES]
+
+
+def source_unit_options(item):
+    try:
+        options = json.loads(item["unit_options"] or "[]")
+        return [x for x in options if isinstance(x, dict)] if isinstance(options, list) else []
+    except (TypeError, ValueError, KeyError):
+        return []
+
+
+@app.route("/property/<int:item_id>")
+def source_listing_detail(item_id: int):
+    item = get_db().execute("SELECT * FROM source_listings WHERE id=? AND active=1", (item_id,)).fetchone()
+    if not item:
+        abort(404)
+    photos = source_photo_entries(item)
+    unit_options = source_unit_options(item)
+    canonical_url = public_base() + request.path
+    return render_template("source_listing_detail.html", item=item, photos=photos,
+                           unit_options=unit_options, canonical_url=canonical_url)
 
 
 @app.route("/homes")
@@ -1114,12 +1750,31 @@ def homes():
         "no_match": not bool(results), "sort_nearby": bool(user_lat and user_lon),
     }
     log_event("property_search", request.path, json.dumps(details))
+    source_results = source_public_listings(category, property_type, q, location, min_price, max_price, min_beds)
+    show_preview_cards = not any((q, location, min_price, max_price, min_beds))
+    if category == "residential":
+        search_place = location[:55].strip()
+        if search_place:
+            seo_page_title = f"Houses and Apartments for Rent in {search_place}, Kenya | PataMahali"
+            seo_meta_description = f"Search houses, apartments and rentals in {search_place}, Kenya. Compare advertised rent, bedrooms, location and listing details on PataMahali. Confirm availability and terms with each advertiser."
+        else:
+            seo_page_title = "Houses for Rent, Bedsitters and Apartments in Kenya | PataMahali"
+            seo_meta_description = "Find houses for rent, apartments, bedsitters and family homes across Kenya. Search by county, estate and neighbourhood, then compare rent, bedrooms and location on PataMahali."
+    else:
+        seo_page_title = "Property Search in Kenya | PataMahali"
+        seo_meta_description = f"Search {CATEGORY_META.get(category, {}).get('label', 'property')} across Kenya by area, type and asking price on PataMahali."
+    source_photo_map = {row["id"]: source_photo_entries(row) for row in source_results}
     return render_template(
-        "homes.html", listings=results, q=q, category=category, property_type=property_type,
+        "homes.html", listings=results, source_listings=source_results,
+        source_photo_map=source_photo_map,
+        source_inventory_count=len(source_results), seo_page_title=seo_page_title,
+        seo_meta_description=seo_meta_description,
+        preview_cards=build_discovery_previews(category, property_type, limit=None, location_filter=""), show_preview_cards=show_preview_cards, q=q, category=category, property_type=property_type,
         location=location, min_price=min_price, max_price=max_price, bedrooms=min_beds,
         types=CATEGORY_META.get(category, {}).get("types", []),
         sorted_by_distance=bool(user_lat and user_lon), fuzzy_used=fuzzy_used,
         category_meta=category_meta,
+        photo_section=(next((section for section in PHOTO_SECTIONS if section["category"] == category and section.get("type") == property_type), None) if property_type else next((section for section in PHOTO_SECTIONS if section["category"] == category and not section.get("type")), None)) or next((section for section in PHOTO_SECTIONS if section["category"] == category), None),
         external_searches=external_property_searches(" ".join(x for x in (q, location) if x), category),
         featured_area_cards=[
             {"name":"Nairobi","slug":"nairobi"}, {"name":"Kiambu","slug":"kiambu"},
@@ -1308,6 +1963,83 @@ def place_area_page(county_slug: str, area_slug: str):
         constituency=constituency, parent_slug=slugify(constituency), area_cards=[], wards=[],
         nearby_constituencies=[], canonical_url=public_base() + request.path)
 
+@app.route("/property-search/<category_slug>")
+@app.route("/property-search/<category_slug>/<county_slug>")
+@app.route("/property-search/<category_slug>/<county_slug>/<constituency_slug>")
+@app.route("/property-search/<category_slug>/<county_slug>/<constituency_slug>/<area_slug>")
+def property_search_page(category_slug: str, county_slug: str | None = None, constituency_slug: str | None = None, area_slug: str | None = None):
+    page = SEO_CATEGORY_PAGES.get(category_slug)
+    if not page:
+        abort(404)
+    category = page["category"]
+    if category not in visible_categories():
+        abort(404)
+    county = county_by_slug(county_slug) if county_slug else None
+    if county_slug and not county:
+        abort(404)
+    constituency = constituency_by_slug(county, constituency_slug) if county and constituency_slug else None
+    if constituency_slug and not constituency:
+        abort(404)
+    area_name = None
+    if area_slug:
+        if not county or not constituency:
+            abort(404)
+        area_card = next((item for item in published_area_cards(county, constituency) if item["slug"] == slugify(area_slug)), None)
+        if area_card:
+            area_name = area_card["name"]
+        else:
+            area_name = next((ward for ward in ward_map(county).get(constituency, []) if slugify(ward) == slugify(area_slug)), None)
+        if not area_name:
+            abort(404)
+    clauses, params = ["l.category=?"], [category]
+    if county:
+        clauses.append("l.county=?"); params.append(county)
+    if constituency:
+        clauses.append("l.constituency=?"); params.append(constituency)
+    if area_name:
+        clauses.append("(lower(COALESCE(l.local_area,''))=lower(?) OR lower(COALESCE(l.ward,''))=lower(?) OR lower(COALESCE(l.location_name,'')) LIKE ? OR lower(COALESCE(l.landmarks,'')) LIKE ?)")
+        area_pattern = f"%{area_name.casefold()}%"
+        params.extend([area_name, area_name, area_pattern, area_pattern])
+    listings = public_listings(" AND ".join(clauses), tuple(params), 300)
+    place_name = area_name or constituency or county or "Kenya"
+    if area_name:
+        place_suffix = f" in {area_name}, {constituency}, {county} County, Kenya"
+    elif constituency:
+        place_suffix = f" in {constituency}, {county} County, Kenya"
+    elif county:
+        place_suffix = f" in {county} County, Kenya"
+    else:
+        place_suffix = " across Kenya"
+    seo_title = f"{page['label']}{place_suffix} | PataMahali"
+    if len(seo_title) > 68:
+        seo_title = f"{page['short']} in {place_name} | PataMahali"
+    description = f"{page['description']}"
+    if area_name:
+        description = f"{page['label']} in {area_name}, {constituency}, {county} County, Kenya. {page['description']} Browse active property adverts for this exact ward or neighbourhood and compare the details supplied by each advertiser."
+    elif constituency:
+        description = f"{page['label']} in {constituency}, {county} County, Kenya. {page['description']} Browse live listings where available, explore nearby wards, and list a property in this exact area."
+    elif county:
+        description = f"{page['label']} in {county} County, Kenya. {page['description']} Explore the county's constituencies and local areas, then open any live listings published here."
+    nearby_areas = [item for item in published_area_cards(county, constituency) if not area_name or item["slug"] != slugify(area_name)][:60] if county else []
+    wards = ward_map(county).get(constituency, []) if county and constituency else []
+    constituency_cards = []
+    if county and not constituency:
+        constituency_cards = [{"name": name, "slug": slugify(name)} for name in COUNTY_CONSTITUENCIES.get(county, [])]
+    enabled = visible_categories()
+    category_links = [{"slug": slug, "label": item["label"], "count": item["category"]} for slug, item in SEO_CATEGORY_PAGES.items() if slug != category_slug and item["category"] in enabled]
+    photo_section = next((section for section in PHOTO_SECTIONS if section["category"] == category and not section.get("type")), None)
+    hero_photo = photo_section["cards"][0] if photo_section and photo_section.get("cards") else None
+    canonical_url = public_base() + request.path
+    # Don't index empty, nearly-identical category/location combinations. The main
+    # county and constituency directory pages remain indexable and discoverable.
+    allow_index = (county is None) or bool(listings)
+    return render_template("property_search_page.html", page=page, category=category, county=county,
+        constituency=constituency, area_name=area_name, place_name=place_name, listings=listings, seo_title=seo_title,
+        description=description, canonical_url=canonical_url, allow_index=allow_index,
+        nearby_areas=nearby_areas, wards=wards, constituency_cards=constituency_cards,
+        category_links=category_links, counties=sorted(COUNTY_CONSTITUENCIES.keys()), hero_photo=hero_photo)
+
+
 @app.route("/listing/<int:listing_id>")
 def listing_detail(listing_id: int):
     row = get_db().execute("SELECT l.*,u.full_name AS partner_name,u.business_name,u.role AS partner_role,u.phone AS partner_phone,u.email AS partner_email,u.contact_preference AS contact_preference,u.website_url AS website_url,u.social_url AS social_url,u.verified AS partner_verified FROM listings l JOIN users u ON l.owner_id=u.id WHERE l.id=?", (listing_id,)).fetchone()
@@ -1409,6 +2141,118 @@ def terms_of_use():
     return render_template("terms.html")
 
 
+@app.route("/about")
+def about_patamahali():
+    return render_template("about.html")
+
+
+@app.route("/company")
+def company_profile():
+    """Public profile of the company behind PataMahali and other digital products."""
+    return render_template("company.html")
+
+
+@app.route("/how-to-use")
+def how_to_use():
+    return render_template("how_to_use.html")
+
+@app.route("/contact")
+def contact_us():
+    return render_template("contact.html")
+
+@app.route("/get-your-own-site", methods=["GET", "POST"])
+def get_your_own_site():
+    """Collect a website/app brief and show a live, server-verified planning range."""
+    estimate_min, estimate_max = calculate_site_build_estimate({})
+    submitted = request.args.get("submitted", "") == "1"
+    if request.method == "POST":
+        # Quiet honeypot: bots that fill the hidden field receive the same success flow.
+        if request.form.get("company_website", "").strip():
+            return redirect(url_for("get_your_own_site", submitted=1))
+        form = request.form
+        name = re.sub(r"\s+", " ", form.get("name", "").strip())[:100]
+        phone = form.get("phone", "").strip()[:50]
+        phone_digits = re.sub(r"\D", "", phone)
+        email = form.get("email", "").strip()[:160]
+        business_name = form.get("business_name", "").strip()[:150]
+        location = form.get("location", "").strip()[:120]
+        project_type = form.get("project_type", "other").strip()
+        project_summary = form.get("project_summary", "").strip()[:4000]
+        pages_count = form.get("pages_count", "1-5").strip()
+        complexity = form.get("complexity", "basic").strip()
+        content_status = form.get("content_status", "ready").strip()
+        domain_status = form.get("domain_status", "not-sure").strip()
+        timeline = form.get("timeline", "flexible").strip()
+        budget_range = form.get("budget_range", "not-sure").strip()
+        selected_features = sorted({value for value in form.getlist("features") if value in SITE_BUILD_FEATURES})
+        valid_email = not email or bool(re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email))
+        valid = (
+            bool(name) and 9 <= len(phone_digits) <= 15 and valid_email
+            and project_type in SITE_BUILD_TYPES and pages_count in SITE_BUILD_PAGE_RANGES
+            and complexity in SITE_BUILD_COMPLEXITY and content_status in SITE_BUILD_CONTENT
+            and domain_status in {"not-sure", "have-domain", "need-domain", "have-hosting", "need-both"}
+            and timeline in SITE_BUILD_TIMELINE
+            and budget_range in {"not-sure", "under-10000", "10000-25000", "25000-50000", "50000-100000", "100000-plus"}
+            and len(project_summary) >= 20
+        )
+        if not valid:
+            flash("Please check your name, phone, email and project brief. The brief should describe what you need in at least a few words.", "warning")
+            estimate_min, estimate_max = calculate_site_build_estimate(form)
+            return render_template(
+                "get_your_own_site.html", estimate_min=estimate_min, estimate_max=estimate_max,
+                form_data=form, selected_features=set(selected_features), pricing_config={
+                    "types": SITE_BUILD_TYPES, "pages": SITE_BUILD_PAGE_RANGES,
+                    "complexity": SITE_BUILD_COMPLEXITY, "content": SITE_BUILD_CONTENT,
+                    "features": SITE_BUILD_FEATURES, "timeline": SITE_BUILD_TIMELINE,
+                }, submitted=False
+            ), 400
+        estimate_min, estimate_max = calculate_site_build_estimate(form)
+        stamp = now_iso()
+        cursor = get_db().execute(
+            "INSERT INTO site_build_requests(name,phone,email,business_name,location,project_type,pages_count,complexity,features_json,content_status,domain_status,timeline,budget_range,project_summary,estimated_min,estimated_max,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'New',?,?)",
+            (name, phone, email, business_name, location, project_type, pages_count, complexity,
+             json.dumps(selected_features), content_status, domain_status, timeline, budget_range,
+             project_summary, estimate_min, estimate_max, stamp, stamp)
+        )
+        request_id = cursor.lastrowid
+        log_event("site_build_request", request.path, json.dumps({"request_id": request_id, "project_type": project_type, "estimate_min": estimate_min, "estimate_max": estimate_max}))
+        flash(f"Your request has been received. Reference #{request_id}. The range is an initial estimate; we will confirm the final scope and price with you.", "success")
+        return redirect(url_for("get_your_own_site", submitted=1))
+    return render_template(
+        "get_your_own_site.html", estimate_min=estimate_min, estimate_max=estimate_max,
+        form_data={}, selected_features=set(), submitted=submitted,
+        pricing_config={"types": SITE_BUILD_TYPES, "pages": SITE_BUILD_PAGE_RANGES,
+            "complexity": SITE_BUILD_COMPLEXITY, "content": SITE_BUILD_CONTENT,
+            "features": SITE_BUILD_FEATURES, "timeline": SITE_BUILD_TIMELINE},
+    )
+
+
+@app.route("/rate-us", methods=["GET", "POST"])
+def rate_site():
+    user = get_current_user()
+    if request.method == "POST":
+        if not user:
+            flash("Sign in first so each account can leave or update one site rating.", "warning")
+            return redirect(url_for("login", next=url_for("rate_site")))
+        if user["role"] == "admin":
+            flash("Administrator accounts cannot submit public site ratings.", "warning")
+            return redirect(url_for("rate_site"))
+        try:
+            stars = int(request.form.get("stars", "0"))
+        except (TypeError, ValueError):
+            stars = 0
+        review = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", request.form.get("review", "")).strip()[:600]
+        if stars not in {1,2,3,4,5}:
+            flash("Choose a rating from 1 to 5 stars.", "error")
+            return redirect(url_for("rate_site"))
+        get_db().execute("INSERT INTO site_reviews(reviewer_id,stars,review,created_at) VALUES(?,?,?,?) ON CONFLICT(reviewer_id) DO UPDATE SET stars=excluded.stars,review=excluded.review,created_at=excluded.created_at", (user["id"], stars, review, now_iso()))
+        audit("site_rating_submitted", "site_review", user["id"], f"Stars={stars}")
+        flash("Thanks for rating PataMahali. Your rating is now included in the public site score.", "success")
+        return redirect(url_for("rate_site"))
+    reviews = get_db().execute("SELECT r.stars,r.review,r.created_at,u.full_name,u.business_name FROM site_reviews r JOIN users u ON u.id=r.reviewer_id ORDER BY r.created_at DESC LIMIT 30").fetchall()
+    mine = get_db().execute("SELECT stars,review FROM site_reviews WHERE reviewer_id=?", (user["id"],)).fetchone() if user and user["role"] != "admin" else None
+    return render_template("rate_us.html", reviews=reviews, my_review=mine)
+
 @app.route("/partners")
 def partners_directory():
     rows = get_db().execute("SELECT u.id,u.full_name,u.business_name,u.role,u.created_at,COUNT(l.id) AS listing_count FROM users u LEFT JOIN listings l ON l.owner_id=u.id AND l.status='available' AND l.approval_status='approved' AND l.payment_status='paid' AND l.property_verified=1 WHERE u.role IN ('owner','agent','host','business') AND u.verified=1 AND u.suspended=0 GROUP BY u.id ORDER BY listing_count DESC,u.full_name").fetchall()
@@ -1430,26 +2274,24 @@ def partner_register():
             flash("Please use your own website or social profile, not a competing property marketplace.", "error")
             return render_template("partner_register.html", form=request.form)
         password = request.form.get("password", "")
-        identity_type = request.form.get("identity_type", "national_id").strip()
+        recovery_question = request.form.get("recovery_question", "").strip()
+        recovery_answer = normalized_recovery_answer(request.form.get("recovery_answer", ""))
+        # Identity-card uploads are optional and are not required to create a partner account.
+        identity_type = "none"
         if contact_preference not in {"whatsapp", "call", "email", "website"}: contact_preference = "whatsapp"
-        front_file = request.files.get("identity_front")
-        back_file = request.files.get("identity_back")
+        front = ""
+        back = ""
         if role not in {"owner", "agent", "host", "business"}:
             role = "owner"
         if not full_name or not phone or not password or len(password) < 10:
             flash("Add your name and phone, and use a password of at least 10 characters.", "error")
             return render_template("partner_register.html", form=request.form)
-        if not front_file or not front_file.filename or not back_file or not back_file.filename:
-            flash("Upload both sides of the identity document to request partner verification.", "error")
+        if recovery_question not in RECOVERY_QUESTIONS or len(recovery_answer) < 3:
+            flash("Choose a private account-recovery question and enter an answer you can remember. The answer is stored as a password hash.", "error")
             return render_template("partner_register.html", form=request.form)
+        # New accounts remain unverified until an administrator reviews contact and property evidence.
         try:
-            front = save_upload(front_file, PRIVATE_DOC_DIR, ALLOWED_DOC_EXTENSIONS)
-            back = save_upload(back_file, PRIVATE_DOC_DIR, ALLOWED_DOC_EXTENSIONS)
-        except ValueError as exc:
-            flash(str(exc), "error")
-            return render_template("partner_register.html", form=request.form)
-        try:
-            cur = get_db().execute("INSERT INTO users(role,account_type,full_name,business_name,email,phone,contact_preference,website_url,social_url,password_hash,identity_type,identity_front,identity_back,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (role, role, full_name, business_name, email, phone, contact_preference, website_url, social_url, generate_password_hash(password), identity_type, front, back, now_iso()))
+            cur = get_db().execute("INSERT INTO users(role,account_type,full_name,business_name,email,phone,contact_preference,website_url,social_url,password_hash,identity_type,identity_front,identity_back,created_at,recovery_question,recovery_answer_hash,recovery_updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (role, role, full_name, business_name, email, phone, contact_preference, website_url, social_url, generate_password_hash(password), identity_type, front, back, now_iso(), recovery_question, generate_password_hash(recovery_answer), now_iso()))
         except sqlite3.IntegrityError:
             flash("That email address is already registered. Please sign in instead or use another email.", "error")
             return render_template("partner_register.html", form=request.form)
@@ -1579,7 +2421,8 @@ def partner_profile_update():
 @partner_required
 def partner_dashboard():
     user = get_current_user()
-    listings = get_db().execute("SELECT * FROM listings WHERE owner_id=? ORDER BY posted_at DESC", (user["id"],)).fetchall()
+    listing_rows = get_db().execute("SELECT * FROM listings WHERE owner_id=? ORDER BY posted_at DESC", (user["id"],)).fetchall()
+    listings = [dict(row) for row in listing_rows]
     interests = get_db().execute("SELECT i.*,l.title AS listing_title,l.owner_id FROM interests i JOIN listings l ON l.id=i.listing_id WHERE l.owner_id=? ORDER BY i.created_at DESC LIMIT 30", (user["id"],)).fetchall()
     stats = {
         "listings": len(listings),
@@ -1587,6 +2430,35 @@ def partner_dashboard():
         "enquiries": get_db().execute("SELECT COUNT(*) FROM interests i JOIN listings l ON i.listing_id=l.id WHERE l.owner_id=?", (user["id"],)).fetchone()[0],
     }
     return render_template("partner_dashboard.html", listings=listings, interests=interests, stats=stats)
+
+
+@app.route("/partner/listings/<int:listing_id>/renew", methods=["GET", "POST"])
+@partner_required
+def partner_renew_listing(listing_id):
+    user = get_current_user()
+    listing = get_db().execute("SELECT * FROM listings WHERE id=? AND owner_id=?", (listing_id, user["id"])).fetchone()
+    if not listing:
+        abort(404)
+    if listing["status"] not in {"available", "expired", "archived"} or not (listing["approval_status"] == "approved" and listing["property_verified"] and listing["payment_status"] == "paid"):
+        flash("Only a previously approved and paid listing that has not been marked taken, rejected or withdrawn can be renewed.", "warning")
+        return redirect(url_for("partner_dashboard"))
+    if request.method == "POST":
+        reference = request.form.get("payment_reference", "").strip()[:120]
+        if not reference:
+            flash("Enter the new M-Pesa/payment reference after paying the same fee shown below.", "error")
+        elif listing["renewal_payment_status"] == "submitted":
+            flash("A renewal payment is already awaiting administrator review for this property.", "warning")
+        else:
+            get_db().execute("UPDATE listings SET renewal_payment_status='submitted',renewal_payment_reference=?,renewal_submitted_at=?,updated_at=? WHERE id=? AND owner_id=?", (reference, now_iso(), now_iso(), listing_id, user["id"]))
+            audit("listing_renewal_payment_submitted", "listing", listing_id, f"Fee={float(listing['fee_amount'] or fee_for_category(listing['category']))}; reference supplied")
+            flash("Renewal payment submitted. The listing stays hidden after its expiry until an administrator confirms the payment.", "success")
+            return redirect(url_for("partner_dashboard"))
+    return render_template("partner_renew_listing.html", listing=listing,
+        renewal_fee=float(listing["fee_amount"] or fee_for_category(listing["category"])),
+        payment_method=setting("payment_method", "M-Pesa"), payment_paybill=setting("payment_paybill", ""),
+        payment_account=setting("payment_account", ""), payment_phone=setting("payment_phone", ""),
+        payment_instructions=setting("payment_instructions", DEFAULT_SETTINGS["payment_instructions"]),
+        expiry_days=listing_lifecycle_days())
 
 
 @app.route("/partner/listings/<int:listing_id>/boost", methods=["GET", "POST"])
@@ -1629,6 +2501,67 @@ def partner_boost(listing_id):
         vvip_fee=setting("boost_fee_vvip", DEFAULT_SETTINGS["boost_fee_vvip"]),
         vip_days=setting("boost_duration_days_vip", DEFAULT_SETTINGS["boost_duration_days_vip"]),
         vvip_days=setting("boost_duration_days_vvip", DEFAULT_SETTINGS["boost_duration_days_vvip"]))
+
+
+@app.route("/partner/recover", methods=["GET", "POST"])
+def partner_recover():
+    account = None
+    stage = "lookup"
+    identity = ""
+    if request.method == "POST":
+        if auth_is_limited("recovery"):
+            flash("Too many recovery attempts. Please try again in 15 minutes.", "error")
+            return render_template("partner_recover.html", stage="lookup", identity=""), 429
+        stage = request.form.get("stage", "lookup")
+        if stage == "lookup":
+            identity = request.form.get("identity", "").strip().lower()[:160]
+            account = get_db().execute("SELECT id,recovery_question,recovery_answer_hash FROM users WHERE (lower(email)=? OR phone=?) AND role IN ('owner','agent','host','business')", (identity, identity)).fetchone()
+            if account and account["recovery_question"] and account["recovery_answer_hash"]:
+                return render_template("partner_recover.html", stage="reset", identity=identity, account_id=account["id"], recovery_question=account["recovery_question"])
+            auth_failed("recovery")
+            flash("We could not verify an owner account with recovery details. Try the account's registered email or phone, or contact support.", "error")
+            return render_template("partner_recover.html", stage="lookup", identity=identity)
+        try:
+            account_id = int(request.form.get("account_id", "0"))
+        except ValueError:
+            account_id = 0
+        account = get_db().execute("SELECT * FROM users WHERE id=? AND role IN ('owner','agent','host','business')", (account_id,)).fetchone()
+        answer = normalized_recovery_answer(request.form.get("recovery_answer", ""))
+        new_password = request.form.get("new_password", "")
+        if not account or not account["recovery_answer_hash"] or not check_password_hash(account["recovery_answer_hash"], answer):
+            auth_failed("recovery")
+            flash("The recovery answer did not match. Please try again.", "error")
+            if account:
+                return render_template("partner_recover.html", stage="reset", identity=account["email"] or account["phone"], account_id=account["id"], recovery_question=account["recovery_question"]), 401
+            return render_template("partner_recover.html", stage="lookup", identity=""), 401
+        if len(new_password) < 10:
+            flash("Use a new password with at least 10 characters.", "error")
+            return render_template("partner_recover.html", stage="reset", identity=account["email"] or account["phone"], account_id=account["id"], recovery_question=account["recovery_question"]), 400
+        get_db().execute("UPDATE users SET password_hash=? WHERE id=?", (generate_password_hash(new_password), account["id"]))
+        auth_succeeded("recovery")
+        audit("partner_password_recovered", "user", account["id"], "Password reset using configured recovery answer")
+        flash("Password updated. You can now sign in to your existing PataMahali account.", "success")
+        return redirect(url_for("partner_login"))
+    return render_template("partner_recover.html", stage=stage, identity=identity)
+
+
+@app.post("/partner/recovery-settings")
+@partner_required
+def partner_recovery_settings():
+    user = get_current_user()
+    question = request.form.get("recovery_question", "").strip()
+    answer = normalized_recovery_answer(request.form.get("recovery_answer", ""))
+    current_password = request.form.get("current_password", "")
+    stored = get_db().execute("SELECT password_hash FROM users WHERE id=?", (user["id"],)).fetchone()
+    if question not in RECOVERY_QUESTIONS or len(answer) < 3:
+        flash("Choose a question and provide an answer of at least 3 characters.", "error")
+    elif not stored or not check_password_hash(stored["password_hash"], current_password):
+        flash("Enter your current password to protect recovery settings.", "error")
+    else:
+        get_db().execute("UPDATE users SET recovery_question=?,recovery_answer_hash=?,recovery_updated_at=? WHERE id=?", (question, generate_password_hash(answer), now_iso(), user["id"]))
+        audit("partner_recovery_settings_updated", "user", user["id"])
+        flash("Account recovery details saved. Your answer is stored as a password hash, not as readable text.", "success")
+    return redirect(url_for("partner_dashboard") + "#account-recovery")
 
 
 @app.route("/partner/management")
@@ -1687,8 +2620,12 @@ def partner_new_listing():
         if latitude is None or longitude is None:
             flash("Add the property's map coordinates to help house seekers reach the real location. You can save this listing, but it cannot be approved until its location is checked.", "info")
         image_names = []
+        selected_image_files = [file for file in request.files.getlist("images") if file and file.filename]
+        if len(selected_image_files) > MAX_LISTING_IMAGES:
+            flash(f"Choose no more than {MAX_LISTING_IMAGES} photos for one property. The first photo becomes the cover image.", "error")
+            return render_template("listing_form.html", form=request.form, categories=CATEGORY_META, price_periods=PRICE_PERIODS, location_catalog=selector_data())
         try:
-            for file in request.files.getlist("images")[:8]:
+            for file in selected_image_files:
                 if file and file.filename:
                     image_names.append(save_upload(file, LISTING_UPLOAD_DIR, ALLOWED_IMAGE_EXTENSIONS))
         except ValueError as exc:
@@ -1757,11 +2694,15 @@ def partner_edit_listing(listing_id):
         names = [name for name in original_names if name not in remove_names]
         try:
             additions = []
-            for file in request.files.getlist("images")[:8]:
-                if file and file.filename:
-                    additions.append(save_upload(file, LISTING_UPLOAD_DIR, ALLOWED_IMAGE_EXTENSIONS))
+            selected_files = [file for file in request.files.getlist("images") if file and file.filename]
+            remaining_slots = max(0, MAX_LISTING_IMAGES - len(names))
+            if len(selected_files) > remaining_slots:
+                flash(f"This property can have up to {MAX_LISTING_IMAGES} photos in total. Remove a saved photo or select fewer new photos.", "error")
+                return redirect(url_for("partner_edit_listing", listing_id=listing_id))
+            for file in selected_files:
+                additions.append(save_upload(file, LISTING_UPLOAD_DIR, ALLOWED_IMAGE_EXTENSIONS))
             if additions:
-                names = (names + additions)[-8:]
+                names = names + additions
         except ValueError as exc:
             flash(str(exc), "error")
             return redirect(url_for("partner_edit_listing", listing_id=listing_id))
@@ -1890,13 +2831,51 @@ def admin_dashboard():
         "pending_review": conn.execute("SELECT COUNT(*) FROM listings WHERE payment_status='paid' AND approval_status='pending'").fetchone()[0],
         "partners": conn.execute("SELECT COUNT(*) FROM users WHERE role IN ('owner','agent','host','business')").fetchone()[0],
         "partners_pending": conn.execute("SELECT COUNT(*) FROM users WHERE role IN ('owner','agent','host','business') AND verified=0 AND suspended=0").fetchone()[0],
+        "visitors_total": conn.execute("SELECT COUNT(DISTINCT visitor_key) FROM visitor_sessions WHERE role != 'administrator' AND last_path NOT LIKE ? AND last_path NOT LIKE '/manage-admin%'", (ADMIN_ROOT.rstrip('/') + '%',)).fetchone()[0],
         "interests": conn.execute("SELECT COUNT(*) FROM interests").fetchone()[0],
         "reports": conn.execute("SELECT COUNT(*) FROM reports WHERE status='open'").fetchone()[0],
+        "site_errors": conn.execute("SELECT COUNT(*) FROM site_errors WHERE status='open'").fetchone()[0],
+        "site_build_requests": conn.execute("SELECT COUNT(*) FROM site_build_requests WHERE status IN ('New','Reviewing')").fetchone()[0],
         "visitors_today": conn.execute("SELECT COUNT(DISTINCT CASE WHEN v.contact_phone != '' THEN 'phone:' || v.contact_phone WHEN v.user_id IS NOT NULL THEN 'account:' || v.user_id ELSE 'browser:' || v.visitor_key END) FROM visitor_events e JOIN visitor_sessions v ON v.visitor_key=e.visitor_key WHERE e.event_type='page_view' AND e.details != 'administrator' AND e.path NOT LIKE ? AND e.path NOT LIKE '/manage-admin%' AND e.created_at>=?", (ADMIN_ROOT + '%', day_start)).fetchone()[0],
     }
     listings = conn.execute("SELECT l.*,u.full_name AS partner_name,u.business_name FROM listings l JOIN users u ON u.id=l.owner_id ORDER BY l.posted_at DESC LIMIT 8").fetchall()
     latest_events = conn.execute("SELECT * FROM visitor_events ORDER BY id DESC LIMIT 10").fetchall()
     return render_template("admin_dashboard.html", stats=stats, listings=listings, events=latest_events)
+
+
+@app.route("/manage-admin/site-build-requests")
+@admin_required
+def admin_site_build_requests():
+    rows = get_db().execute(
+        "SELECT * FROM site_build_requests ORDER BY CASE status WHEN 'New' THEN 0 WHEN 'Reviewing' THEN 1 WHEN 'Contacted' THEN 2 ELSE 3 END, created_at DESC LIMIT 300"
+    ).fetchall()
+    requests_with_features = []
+    for row in rows:
+        item = dict(row)
+        try:
+            item["selected_features"] = [SITE_BUILD_FEATURES[key]["label"] for key in json.loads(item.get("features_json") or "[]") if key in SITE_BUILD_FEATURES]
+        except (TypeError, json.JSONDecodeError):
+            item["selected_features"] = []
+        item["project_label"] = SITE_BUILD_TYPES.get(item["project_type"], SITE_BUILD_TYPES["other"])["label"]
+        requests_with_features.append(item)
+    return render_template("admin_site_build_requests.html", requests=requests_with_features, page_title="Website & app requests")
+
+
+@app.post("/manage-admin/site-build-requests/<int:request_id>")
+@admin_required
+def admin_site_build_request_update(request_id: int):
+    row = get_db().execute("SELECT id FROM site_build_requests WHERE id=?", (request_id,)).fetchone()
+    if not row:
+        abort(404)
+    status = request.form.get("status", "New").strip()
+    if status not in {"New", "Reviewing", "Contacted", "Quoted", "Accepted", "Closed"}:
+        flash("Choose a valid request status.", "warning")
+        return redirect(url_for("admin_site_build_requests"))
+    note = request.form.get("admin_note", "").strip()[:3000]
+    get_db().execute("UPDATE site_build_requests SET status=?,admin_note=?,updated_at=? WHERE id=?", (status, note, now_iso(), request_id))
+    audit("site_build_request_updated", "site_build_request", request_id, f"Status: {status}")
+    flash(f"Website request #{request_id} updated.", "success")
+    return redirect(url_for("admin_site_build_requests") + f"#request-{request_id}")
 
 
 @app.route("/manage-admin/discoveries", methods=["GET", "POST"])
@@ -1910,6 +2889,128 @@ def admin_market_discoveries():
 @admin_required
 def admin_market_discovery_delete(item_id):
     return redirect(url_for("admin_listings"))
+
+
+def remove_orphaned_source_uploads(filenames):
+    """Remove uploaded source-gallery files only when no listing still uses them."""
+    names = {Path(str(name)).name for name in filenames if name}
+    if not names:
+        return
+    referenced = set()
+    rows = get_db().execute("SELECT gallery_images FROM source_listings").fetchall()
+    for row in rows:
+        try:
+            photos = json.loads(row["gallery_images"] or "[]")
+        except (TypeError, ValueError, KeyError):
+            photos = []
+        for photo in photos if isinstance(photos, list) else []:
+            if isinstance(photo, dict) and photo.get("file"):
+                referenced.add(Path(str(photo["file"])).name)
+    for name in names - referenced:
+        (SOURCE_LISTING_UPLOAD_DIR / name).unlink(missing_ok=True)
+
+
+@app.route("/manage-admin/source-listings", methods=["GET", "POST"])
+@admin_required
+def admin_source_listings():
+    if request.method == "POST":
+        action = request.form.get("action", "")
+        if action == "delete_all":
+            old_rows = get_db().execute("SELECT gallery_images FROM source_listings").fetchall()
+            old_files = []
+            for old_row in old_rows:
+                try:
+                    old_gallery = json.loads(old_row["gallery_images"] or "[]")
+                except (TypeError, ValueError, KeyError):
+                    old_gallery = []
+                old_files.extend(photo.get("file") for photo in old_gallery if isinstance(photo, dict) and photo.get("file"))
+            deleted = get_db().execute("DELETE FROM source_listings").rowcount
+            remove_orphaned_source_uploads(old_files)
+            audit("source_inventory_cleared", "source_listings", 0, f"Removed {deleted} source-checked adverts")
+            flash(f"Removed {deleted} imported properties. They will not be re-added on restart.", "success")
+        return redirect(url_for("admin_source_listings"))
+    rows = get_db().execute("SELECT * FROM source_listings ORDER BY display_order,id").fetchall()
+    source_photo_counts = {row["id"]: len(source_photo_entries(row)) for row in rows}
+    return render_template("admin_source_listings.html", source_rows=rows,
+                           source_photo_counts=source_photo_counts, page_title="Imported properties")
+
+
+@app.route("/manage-admin/source-listings/<int:item_id>/photos", methods=["GET", "POST"])
+@admin_required
+def admin_source_listing_photos(item_id: int):
+    row = get_db().execute("SELECT * FROM source_listings WHERE id=?", (item_id,)).fetchone()
+    if not row:
+        abort(404)
+    if request.method == "POST":
+        try:
+            gallery = json.loads(row["gallery_images"] or "[]")
+            if not isinstance(gallery, list):
+                gallery = []
+            remove_names = set(request.form.getlist("remove_images"))
+            removed = [x for x in gallery if isinstance(x, dict) and x.get("file") in remove_names]
+            gallery = [x for x in gallery if not (isinstance(x, dict) and x.get("file") in remove_names)]
+            uploaded = []
+            cover_file = request.files.get("cover_photo")
+            if cover_file and cover_file.filename:
+                filename = save_upload(cover_file, SOURCE_LISTING_UPLOAD_DIR, ALLOWED_IMAGE_EXTENSIONS)
+                uploaded.append(filename)
+                gallery = [x for x in gallery if str(x.get("label", "")).casefold() != "exterior"]
+                gallery.insert(0, {"file": filename, "label": "Exterior"})
+            interior_label = request.form.get("interior_label", "Interior")
+            if interior_label not in {"Living room", "Bedroom", "Kitchen", "Bathroom", "Balcony", "Staircase / floor", "Floor plan", "Other interior"}:
+                interior_label = "Interior"
+            interior_files = [f for f in request.files.getlist("interior_photos") if f and f.filename]
+            if len(gallery) + len(interior_files) > MAX_LISTING_IMAGES:
+                raise ValueError(f"A property can show up to {MAX_LISTING_IMAGES} photos. Remove a few before adding more.")
+            for photo_file in interior_files:
+                filename = save_upload(photo_file, SOURCE_LISTING_UPLOAD_DIR, ALLOWED_IMAGE_EXTENSIONS)
+                uploaded.append(filename)
+                gallery.append({"file": filename, "label": interior_label})
+            if len(gallery) + (1 if row["image_url"] else 0) > MAX_LISTING_IMAGES:
+                raise ValueError(f"A property can show up to {MAX_LISTING_IMAGES} photos including its existing main photo.")
+            get_db().execute("UPDATE source_listings SET gallery_images=?,updated_at=? WHERE id=?",
+                             (json.dumps(gallery, ensure_ascii=False), now_iso(), item_id))
+            remove_orphaned_source_uploads(old.get("file") for old in removed)
+            audit("source_listing_photos_updated", "source_listing", item_id, f"Saved {len(gallery)} uploaded gallery photos")
+            flash("Property photos updated.", "success")
+            return redirect(url_for("admin_source_listing_photos", item_id=item_id))
+        except ValueError as exc:
+            for filename in locals().get("uploaded", []):
+                (SOURCE_LISTING_UPLOAD_DIR / filename).unlink(missing_ok=True)
+            flash(str(exc), "error")
+    row = get_db().execute("SELECT * FROM source_listings WHERE id=?", (item_id,)).fetchone()
+    return render_template("admin_source_listing_photos.html", item=row,
+                           uploaded_photos=json.loads(row["gallery_images"] or "[]"),
+                           page_title="Property photo gallery")
+
+
+@app.route("/source-media/<path:filename>")
+def source_listing_media(filename):
+    if Path(filename).name != filename or Path(filename).suffix.lower().lstrip(".") not in ALLOWED_IMAGE_EXTENSIONS:
+        abort(404)
+    if not get_db().execute("SELECT 1 FROM source_listings WHERE gallery_images LIKE ? AND active=1 LIMIT 1", (f"%{filename}%",)).fetchone():
+        abort(404)
+    response = send_from_directory(SOURCE_LISTING_UPLOAD_DIR, filename, max_age=86400)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@app.post("/manage-admin/source-listings/<int:item_id>/delete")
+@admin_required
+def admin_source_listing_delete(item_id: int):
+    row = get_db().execute("SELECT title,gallery_images FROM source_listings WHERE id=?", (item_id,)).fetchone()
+    if not row:
+        abort(404)
+    try:
+        old_gallery = json.loads(row["gallery_images"] or "[]")
+    except (TypeError, ValueError, KeyError):
+        old_gallery = []
+    old_files = [photo.get("file") for photo in old_gallery if isinstance(photo, dict) and photo.get("file")]
+    get_db().execute("DELETE FROM source_listings WHERE id=?", (item_id,))
+    remove_orphaned_source_uploads(old_files)
+    audit("source_listing_removed", "source_listing", item_id, row["title"])
+    flash("Imported source advert removed. Your own listings were not changed.", "success")
+    return redirect(url_for("admin_source_listings"))
 
 
 @app.route("/manage-admin/listings")
@@ -1964,21 +3065,25 @@ def admin_edit_listing(listing_id):
             return redirect(url_for("admin_edit_listing", listing_id=listing_id))
         images = listing_images(row)
         additions = []
+        selected_files = [file for file in request.files.getlist("images") if file and file.filename]
+        if len(images) + len(selected_files) > MAX_LISTING_IMAGES:
+            flash(f"A property can have up to {MAX_LISTING_IMAGES} photos in total. Remove photos before adding more.", "error")
+            return redirect(url_for("admin_edit_listing", listing_id=listing_id))
         try:
-            for file in request.files.getlist("images")[:8]:
-                if file and file.filename:
-                    additions.append(save_upload(file, LISTING_UPLOAD_DIR, ALLOWED_IMAGE_EXTENSIONS))
+            for file in selected_files:
+                additions.append(save_upload(file, LISTING_UPLOAD_DIR, ALLOWED_IMAGE_EXTENSIONS))
         except ValueError as exc:
             for name in additions: (LISTING_UPLOAD_DIR / name).unlink(missing_ok=True)
             flash(str(exc), "error")
             return redirect(url_for("admin_edit_listing", listing_id=listing_id))
-        images = (images + additions)[-8:]
+        images = images + additions
         changed_category = category != row["category"]
         payment_status = "pending" if changed_category else row["payment_status"]
         payment_reference = "" if changed_category else row["payment_reference"]
         fee_amount = fee_for_category(category) if changed_category else float(row["fee_amount"])
-        get_db().execute("""UPDATE listings SET category=?,property_type=?,title=?,description=?,price_amount=?,price_period=?,deposit_amount=?,bedrooms=?,bathrooms=?,floor_area=?,amenities=?,water_quality=?,location_name=?,landmarks=?,latitude=?,longitude=?,property_condition=?,images=?,status='pending',approval_status='pending',payment_status=?,payment_reference=?,fee_amount=?,property_verified=0,last_confirmed_at='',updated_at=? WHERE id=?""",
-            (category,property_type,title,description,price_amount,price_period,deposit_amount,bedrooms,bathrooms,request.form.get("floor_area", "").strip()[:80],request.form.get("amenities", "").strip()[:1200],water_quality,location_name,landmarks,latitude,longitude,condition,json.dumps(images),payment_status,payment_reference,fee_amount,now_iso(),listing_id))
+        admin_rank = int(row["admin_rank"] or 0)
+        get_db().execute("""UPDATE listings SET category=?,property_type=?,title=?,description=?,price_amount=?,price_period=?,deposit_amount=?,bedrooms=?,bathrooms=?,floor_area=?,amenities=?,water_quality=?,location_name=?,landmarks=?,latitude=?,longitude=?,property_condition=?,images=?,status='pending',approval_status='pending',payment_status=?,payment_reference=?,fee_amount=?,property_verified=0,admin_rank=?,last_confirmed_at='',updated_at=? WHERE id=?""",
+            (category,property_type,title,description,price_amount,price_period,deposit_amount,bedrooms,bathrooms,request.form.get("floor_area", "").strip()[:80],request.form.get("amenities", "").strip()[:1200],water_quality,location_name,landmarks,latitude,longitude,condition,json.dumps(images),payment_status,payment_reference,fee_amount,admin_rank,now_iso(),listing_id))
         audit("admin_edited_listing", "listing", listing_id, "Listing returned to verification after admin edit")
         flash("Property updated. It is in the review queue and will be republished only after the required checks pass.", "success")
         return redirect(url_for("admin_listings"))
@@ -2011,21 +3116,50 @@ def admin_listing_action(listing_id):
         elif not listing_images(row):
             flash("A property photo is required before approval.", "error")
         else:
-            get_db().execute("UPDATE listings SET approval_status='approved',property_verified=1,status='available',last_confirmed_at=?,updated_at=? WHERE id=?", (now_iso(), now_iso(), listing_id))
-            audit("listing_verified_and_approved", "listing", listing_id)
+            published_at = now_iso()
+            listing_expires = (datetime.now(timezone.utc) + timedelta(days=listing_lifecycle_days())).replace(microsecond=0).isoformat()
+            get_db().execute("UPDATE listings SET approval_status='approved',property_verified=1,status='available',last_confirmed_at=?,expires_at=?,archived_at='',updated_at=? WHERE id=?", (published_at, listing_expires, published_at, listing_id))
+            audit("listing_verified_and_approved", "listing", listing_id, f"Publication term ends {listing_expires}")
             flash("Property approved and published. It now passes the payment, partner and property verification gates.", "success")
+    elif action == "confirm_renewal":
+        reference = (request.form.get("payment_reference", "").strip() or row["renewal_payment_reference"] or "")[:120]
+        if row["renewal_payment_status"] != "submitted" or not reference:
+            flash("A submitted renewal reference is required before confirming renewal.", "error")
+        elif not row["owner_verified"] or row["approval_status"] != "approved" or not row["property_verified"]:
+            flash("This property does not pass the partner and listing checks required for renewal.", "error")
+        else:
+            renewal_time = datetime.now(timezone.utc).replace(microsecond=0)
+            current_expiry = None
+            try:
+                current_expiry = datetime.fromisoformat(row["expires_at"]) if row["expires_at"] else None
+                if current_expiry and current_expiry.tzinfo is None:
+                    current_expiry = current_expiry.replace(tzinfo=timezone.utc)
+            except ValueError:
+                current_expiry = None
+            renewal_start = current_expiry if current_expiry and current_expiry > renewal_time else renewal_time
+            renewed_until = (renewal_start + timedelta(days=listing_lifecycle_days())).replace(microsecond=0).isoformat()
+            get_db().execute("UPDATE listings SET renewal_payment_status='paid',payment_reference=CASE WHEN payment_reference='' THEN ? ELSE payment_reference END,renewal_payment_reference=?,renewal_count=renewal_count+1,renewal_submitted_at='',expires_at=?,status='available',last_confirmed_at=?,archived_at='',updated_at=? WHERE id=?", (reference, reference, renewed_until, renewal_time.isoformat(), renewal_time.isoformat(), listing_id))
+            audit("listing_renewal_payment_confirmed", "listing", listing_id, f"Renewed until {renewed_until}; reference={reference}")
+            flash(f"Renewal confirmed. The property term now runs through {renewed_until[:10]}.", "success")
     elif action == "reject":
         get_db().execute("UPDATE listings SET approval_status='rejected',status='rejected',updated_at=? WHERE id=?", (now_iso(), listing_id))
         audit("listing_rejected", "listing", listing_id, request.form.get("reason", "")[:500])
         flash("Listing rejected and kept out of public search.", "success")
+    elif action in {"pin", "unpin"}:
+        rank = 1 if action == "pin" else 0
+        get_db().execute("UPDATE listings SET admin_rank=?,updated_at=? WHERE id=?", (rank, now_iso(), listing_id))
+        audit("admin_priority_changed", "listing", listing_id, "Private priority enabled" if rank else "Private priority removed")
+        flash("Private listing priority updated.", "success")
     elif action == "mark_taken":
         get_db().execute("UPDATE listings SET status='occupied',updated_at=? WHERE id=?", (now_iso(), listing_id))
         audit("admin_marked_taken", "listing", listing_id)
         flash("Listing marked as taken.", "success")
     elif action == "reinstate":
         if row["payment_status"] == "paid" and row["approval_status"] == "approved" and row["property_verified"] and row["owner_verified"]:
-            get_db().execute("UPDATE listings SET status='available',last_confirmed_at=?,updated_at=? WHERE id=?", (now_iso(), now_iso(), listing_id))
-            audit("admin_reinstated_listing", "listing", listing_id)
+            reinstated_at = now_iso()
+            reinstated_expiry = (datetime.now(timezone.utc) + timedelta(days=listing_lifecycle_days())).replace(microsecond=0).isoformat()
+            get_db().execute("UPDATE listings SET status='available',last_confirmed_at=?,expires_at=?,archived_at='',updated_at=? WHERE id=?", (reinstated_at, reinstated_expiry, reinstated_at, listing_id))
+            audit("admin_reinstated_listing", "listing", listing_id, f"New term ends {reinstated_expiry}")
             flash("Listing reinstated by administrator.", "success")
         else:
             flash("This listing does not meet all publication checks and cannot be reinstated.", "error")
@@ -2033,15 +3167,13 @@ def admin_listing_action(listing_id):
         get_db().execute("UPDATE listings SET status='removed',approval_status='rejected',updated_at=? WHERE id=?", (now_iso(), listing_id))
         audit("listing_removed", "listing", listing_id, request.form.get("reason", "")[:500])
         flash("Listing removed from public results. Its history has been retained.", "success")
-    elif action == "delete_permanently":
-        for filename in listing_images(row):
-            (LISTING_UPLOAD_DIR / filename).unlink(missing_ok=True)
-        audit("listing_deleted_permanently", "listing", listing_id, f"Title={row['title'][:160]}")
-        get_db().execute("DELETE FROM interests WHERE listing_id=?", (listing_id,))
-        get_db().execute("DELETE FROM reports WHERE listing_id=?", (listing_id,))
-        get_db().execute("DELETE FROM ratings WHERE listing_id=?", (listing_id,))
-        get_db().execute("DELETE FROM listings WHERE id=?", (listing_id,))
-        flash("Property permanently deleted along with its listing-level enquiries and ratings.", "success")
+    elif action in {"delete_permanently", "archive_listing"}:
+        # Safety-first soft deletion: remove from public search, but preserve owner data,
+        # uploaded property photos, enquiries, ratings and audit history for recovery.
+        archived_at = now_iso()
+        get_db().execute("UPDATE listings SET status='archived',approval_status='removed',archived_at=?,updated_at=? WHERE id=?", (archived_at, archived_at, listing_id))
+        audit("listing_archived_not_hard_deleted", "listing", listing_id, f"Title={row['title'][:160]}; data retained for recovery")
+        flash("Property archived and removed from public search. The listing record, photos, enquiries and ratings were retained for data safety.", "success")
     else:
         flash("Unknown listing action.", "error")
     return redirect(url_for("admin_listings"))
@@ -2061,12 +3193,12 @@ def admin_partner_action(user_id):
     if not user: abort(404)
     action = request.form.get("action", "")
     if action == "verify":
-        if not user["identity_front"] or not user["identity_back"]:
-            flash("Cannot verify this partner: both identity document sides are missing.", "error")
+        if not user["phone"]:
+            flash("A working contact number is required before verification.", "error")
         else:
             get_db().execute("UPDATE users SET verified=1,suspended=0 WHERE id=?", (user_id,))
-            audit("partner_identity_verified", "user", user_id)
-            flash("Partner verified. Property listings still require their own checks and confirmed payment.", "success")
+            audit("partner_contact_reviewed", "user", user_id, "Admin confirmed contact details and reviewed available account/listing evidence; no ID image required.")
+            flash("Partner account verified after administrator review. Check each property separately before marking it as checked.", "success")
     elif action == "unverify":
         get_db().execute("UPDATE users SET verified=0 WHERE id=?", (user_id,))
         audit("partner_verification_revoked", "user", user_id)
@@ -2152,11 +3284,34 @@ def admin_report_action(report_id):
     return redirect(url_for("admin_reports"))
 
 
+@app.post("/manage-admin/analytics/visitors/<visitor_key>/remove")
+@admin_required
+def admin_remove_visitor_record(visitor_key):
+    """Remove one visitor analytics record only; never delete the person's account or listings."""
+    key = (visitor_key or "").strip()
+    if not key or len(key) > 100 or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for ch in key):
+        abort(400)
+    conn = get_db()
+    row = conn.execute(
+        "SELECT visitor_key, role, user_id FROM visitor_sessions WHERE visitor_key=?", (key,)
+    ).fetchone()
+    if not row or row["role"] == "administrator":
+        flash("That public visitor record was not found.", "warning")
+        return redirect(url_for("admin_analytics"))
+    # The account, submitted properties, and enquiries are deliberately untouched.
+    conn.execute("DELETE FROM visitor_events WHERE visitor_key=?", (key,))
+    conn.execute("DELETE FROM visitor_sessions WHERE visitor_key=?", (key,))
+    audit("admin_removed_visitor_analytics_record", "visitor_session", key,
+          "Removed analytics record only; user account and property records retained")
+    flash("Visitor analytics record removed. Any account and property listings were kept.", "success")
+    return redirect(url_for("admin_analytics"))
+
+
 @app.route("/manage-admin/analytics")
 @admin_required
 def admin_analytics():
     conn = get_db()
-    sessions = conn.execute("SELECT v.*,COALESCE(NULLIF(u.full_name,''),NULLIF(v.contact_name,'')) AS full_name,u.business_name,COALESCE(NULLIF(u.phone,''),NULLIF(v.contact_phone,'')) AS account_phone FROM visitor_sessions v LEFT JOIN users u ON v.user_id=u.id WHERE v.role != 'administrator' ORDER BY v.last_seen DESC LIMIT 250").fetchall()
+    sessions = conn.execute("SELECT v.*,COALESCE(NULLIF(u.full_name,''),NULLIF(v.contact_name,'')) AS full_name,u.business_name,COALESCE(NULLIF(u.phone,''),NULLIF(v.contact_phone,'')) AS account_phone FROM visitor_sessions v LEFT JOIN users u ON v.user_id=u.id WHERE v.role != 'administrator' AND v.last_path NOT LIKE ? AND v.last_path NOT LIKE '/manage-admin%' ORDER BY v.last_seen DESC LIMIT 250", (ADMIN_ROOT.rstrip('/') + '%',)).fetchall()
     top_pages = conn.execute("SELECT e.path,COUNT(*) AS hits,COUNT(DISTINCT CASE WHEN v.contact_phone != '' THEN 'phone:' || v.contact_phone WHEN v.user_id IS NOT NULL THEN 'account:' || v.user_id ELSE 'browser:' || v.visitor_key END) AS visitors FROM visitor_events e JOIN visitor_sessions v ON v.visitor_key=e.visitor_key WHERE e.event_type='page_view' AND e.details != 'administrator' AND e.path NOT LIKE '/manage-admin%' AND e.path NOT LIKE ? GROUP BY e.path ORDER BY hits DESC LIMIT 15", (ADMIN_ROOT + '%',)).fetchall()
     search_events = conn.execute("SELECT details,created_at FROM visitor_events WHERE event_type='property_search' ORDER BY id DESC LIMIT 1500").fetchall()
     popular_counter, failed_counter = Counter(), Counter()
@@ -2180,12 +3335,12 @@ def admin_analytics():
     day_start = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
     active_after = (now - timedelta(minutes=15)).isoformat()
     totals = {
-        "sessions": conn.execute("SELECT COUNT(DISTINCT CASE WHEN contact_phone != '' THEN 'phone:' || contact_phone WHEN user_id IS NOT NULL THEN 'account:' || user_id ELSE 'browser:' || visitor_key END) FROM visitor_sessions WHERE role != 'administrator'").fetchone()[0],
-        "returning": conn.execute("SELECT COUNT(DISTINCT CASE WHEN contact_phone != '' THEN 'phone:' || contact_phone WHEN user_id IS NOT NULL THEN 'account:' || user_id ELSE 'browser:' || visitor_key END) FROM visitor_sessions v WHERE role != 'administrator' AND (visit_count>1 OR (contact_phone != '' AND contact_phone IN (SELECT contact_phone FROM visitor_sessions WHERE contact_phone != '' GROUP BY contact_phone HAVING COUNT(*)>1)) OR (user_id IS NOT NULL AND user_id IN (SELECT user_id FROM visitor_sessions WHERE user_id IS NOT NULL GROUP BY user_id HAVING COUNT(*)>1)))").fetchone()[0],
-        "shared": conn.execute("SELECT COUNT(DISTINCT CASE WHEN contact_phone != '' THEN 'phone:' || contact_phone WHEN user_id IS NOT NULL THEN 'account:' || user_id ELSE 'browser:' || visitor_key END) FROM visitor_sessions WHERE role != 'administrator' AND location_shared=1").fetchone()[0],
+        "sessions": conn.execute("SELECT COUNT(DISTINCT visitor_key) FROM visitor_sessions WHERE role != 'administrator' AND last_path NOT LIKE ? AND last_path NOT LIKE '/manage-admin%'", (ADMIN_ROOT.rstrip('/') + '%',)).fetchone()[0],
+        "returning": conn.execute("SELECT COUNT(DISTINCT visitor_key) FROM visitor_sessions v WHERE role != 'administrator' AND last_path NOT LIKE ? AND last_path NOT LIKE '/manage-admin%' AND (visit_count>1 OR (contact_phone != '' AND contact_phone IN (SELECT contact_phone FROM visitor_sessions WHERE contact_phone != '' GROUP BY contact_phone HAVING COUNT(*)>1)) OR (user_id IS NOT NULL AND user_id IN (SELECT user_id FROM visitor_sessions WHERE user_id IS NOT NULL GROUP BY user_id HAVING COUNT(*)>1)))", (ADMIN_ROOT.rstrip('/') + '%',)).fetchone()[0],
+        "shared": conn.execute("SELECT COUNT(DISTINCT visitor_key) FROM visitor_sessions WHERE role != 'administrator' AND location_shared=1 AND last_path NOT LIKE ? AND last_path NOT LIKE '/manage-admin%'", (ADMIN_ROOT.rstrip('/') + '%',)).fetchone()[0],
         "today": conn.execute("SELECT COUNT(DISTINCT CASE WHEN v.contact_phone != '' THEN 'phone:' || v.contact_phone WHEN v.user_id IS NOT NULL THEN 'account:' || v.user_id ELSE 'browser:' || v.visitor_key END) FROM visitor_events e JOIN visitor_sessions v ON v.visitor_key=e.visitor_key WHERE e.event_type='page_view' AND e.details != 'administrator' AND e.path NOT LIKE ? AND e.path NOT LIKE '/manage-admin%' AND e.created_at>=?", (ADMIN_ROOT + '%', day_start)).fetchone()[0],
-        "active": conn.execute("SELECT COUNT(DISTINCT CASE WHEN contact_phone != '' THEN 'phone:' || contact_phone WHEN user_id IS NOT NULL THEN 'account:' || user_id ELSE 'browser:' || visitor_key END) FROM visitor_sessions WHERE role != 'administrator' AND last_seen>=?", (active_after,)).fetchone()[0],
-        "mobile": conn.execute("SELECT COUNT(DISTINCT CASE WHEN contact_phone != '' THEN 'phone:' || contact_phone WHEN user_id IS NOT NULL THEN 'account:' || user_id ELSE 'browser:' || visitor_key END) FROM visitor_sessions WHERE role != 'administrator' AND (device LIKE '%phone%' OR device LIKE '%Mobile%' OR device LIKE '%iPhone%' OR device LIKE '%iPad%' OR device LIKE '%Android%')").fetchone()[0],
+        "active": conn.execute("SELECT COUNT(DISTINCT visitor_key) FROM visitor_sessions WHERE role != 'administrator' AND last_seen>=? AND last_path NOT LIKE ? AND last_path NOT LIKE '/manage-admin%'", (active_after, ADMIN_ROOT.rstrip('/') + '%')).fetchone()[0],
+        "mobile": conn.execute("SELECT COUNT(DISTINCT visitor_key) FROM visitor_sessions WHERE role != 'administrator' AND last_path NOT LIKE ? AND last_path NOT LIKE '/manage-admin%' AND (device LIKE '%phone%' OR device LIKE '%Mobile%' OR device LIKE '%iPhone%' OR device LIKE '%iPad%' OR device LIKE '%Android%')", (ADMIN_ROOT.rstrip('/') + '%',)).fetchone()[0],
         "searches": conn.execute("SELECT COUNT(*) FROM visitor_events WHERE event_type='property_search'").fetchone()[0],
         "no_results": sum(failed_counter.values()),
     }
@@ -2306,6 +3461,9 @@ def admin_settings():
             if key in {"brand_primary", "brand_accent"} and not (len(value) == 7 and value.startswith("#") and all(c in "0123456789abcdefABCDEF" for c in value[1:])):
                 flash(f"{key.replace('_',' ').title()} must be a valid hex color.", "error")
                 return redirect(url_for("admin_settings"))
+            if key == "public_theme" and value not in {"signature", "festive", "warm", "contrast"}:
+                flash("Choose one of the available public themes.", "error")
+                return redirect(url_for("admin_settings"))
             if key == "management_url" and value and not safe_external_url(value):
                 flash("Management URL must begin with https:// or http:// and include a valid host.", "error")
                 return redirect(url_for("admin_settings"))
@@ -2389,12 +3547,68 @@ def admin_settings():
     return render_template("admin_settings.html", settings=settings)
 
 
+
+@app.post("/manage-admin/backups/github")
+@admin_required
+def admin_github_backup():
+    if setting("github_backup_enabled", "0") != "1":
+        flash("Enable GitHub snapshots in Site & fees before using this action.", "warning")
+        return redirect(url_for("admin_backups"))
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip().strip("/")
+    key = os.environ.get("GITHUB_BACKUP_FERNET_KEY", "").strip()
+    branch = os.environ.get("GITHUB_BACKUP_BRANCH", "main").strip() or "main"
+    if not token or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or not key:
+        flash("GitHub backup is not configured. Add GITHUB_TOKEN, GITHUB_REPOSITORY and GITHUB_BACKUP_FERNET_KEY in Render variables.", "error")
+        return redirect(url_for("admin_backups"))
+    try:
+        from cryptography.fernet import Fernet
+        from urllib.request import Request, urlopen
+        from urllib.error import HTTPError, URLError
+        fernet = Fernet(key.encode("ascii"))
+        api_base = "https://api.github.com/repos/" + repo
+        headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "PataMahali-Backup"}
+        req = Request(api_base, headers=headers, method="GET")
+        with urlopen(req, timeout=20) as response: repo_info = json.loads(response.read().decode("utf-8"))
+        if not repo_info.get("private"):
+            flash("Safety check blocked this upload: the target GitHub repository is not private.", "error")
+            return redirect(url_for("admin_backups"))
+        with tempfile.NamedTemporaryFile(prefix="pm-gh-", suffix=".sqlite3", delete=False) as handle: snap_path = Path(handle.name)
+        try:
+            create_db_snapshot(snap_path)
+            encrypted = fernet.encrypt(snap_path.read_bytes())
+        finally:
+            snap_path.unlink(missing_ok=True)
+        if len(encrypted) > 45 * 1024 * 1024:
+            flash("Encrypted snapshot exceeds the safe GitHub single-file limit. Keep this backup local or use a dedicated object store.", "error")
+            return redirect(url_for("admin_backups"))
+        remote_path = "backups/patamahali/latest.sqlite3.fernet"
+        contents_url = api_base + "/contents/" + remote_path
+        payload = {"message": "Update encrypted PataMahali SQLite snapshot", "content": __import__("base64").b64encode(encrypted).decode("ascii"), "branch": branch}
+        check_req = Request(contents_url + "?ref=" + quote_plus(branch), headers=headers, method="GET")
+        try:
+            with urlopen(check_req, timeout=20) as response: existing = json.loads(response.read().decode("utf-8"))
+            if existing.get("sha"): payload["sha"] = existing["sha"]
+        except HTTPError as exc:
+            if exc.code != 404: raise
+        put_headers = {**headers, "Content-Type": "application/json"}
+        put_req = Request(contents_url, data=json.dumps(payload).encode("utf-8"), headers=put_headers, method="PUT")
+        with urlopen(put_req, timeout=45) as response: result = json.loads(response.read().decode("utf-8"))
+        audit("encrypted_github_backup_created", "backup", remote_path, "Private repo snapshot committed")
+        flash("Encrypted SQLite snapshot committed to the configured private GitHub repository.", "success")
+    except Exception as exc:
+        print(f"GitHub backup failure: {type(exc).__name__}: {exc}")
+        record_site_error(500, f"Encrypted GitHub backup failed: {type(exc).__name__}: {exc}")
+        audit("github_backup_failed", "backup", repo or "unconfigured", type(exc).__name__)
+        flash("GitHub backup failed. Open Site errors / server logs and verify the token, private repo, encryption key and branch. No live database was changed.", "error")
+    return redirect(url_for("admin_backups"))
+
 @app.route("/manage-admin/backups")
 @admin_required
 def admin_backups():
     files = sorted(BACKUP_DIR.glob("*.sqlite3"), key=lambda p: p.stat().st_mtime, reverse=True)
     backups = [{"name": p.name, "size": p.stat().st_size, "modified": datetime.fromtimestamp(p.stat().st_mtime).strftime("%d %b %Y %H:%M"), "url": url_for("admin_download_backup", filename=p.name)} for p in files[:50]]
-    return render_template("admin_backups.html", backups=backups, db_size=DB_PATH.stat().st_size if DB_PATH.exists() else 0)
+    return render_template("admin_backups.html", backups=backups, db_size=DB_PATH.stat().st_size if DB_PATH.exists() else 0, settings=all_settings())
 
 
 @app.post("/manage-admin/backups/create")
@@ -2403,7 +3617,7 @@ def admin_create_backup():
     filename = f"manual-{datetime.now().strftime('%Y%m%d-%H%M%S')}.sqlite3"
     path = create_db_snapshot(BACKUP_DIR / filename)
     audit("manual_database_backup_created", "backup", filename, f"{path.stat().st_size} bytes")
-    flash(f"Full SQLite backup created: {filename}", "success")
+    flash(f"Database-only SQLite snapshot created: {filename}", "success")
     return redirect(url_for("admin_backups"))
 
 
@@ -2414,6 +3628,24 @@ def admin_download_current_backup():
     path = create_db_snapshot(BACKUP_DIR / filename)
     audit("database_backup_downloaded", "backup", filename)
     return send_file(path, as_attachment=True, download_name=filename, mimetype="application/vnd.sqlite3", max_age=0)
+
+
+@app.route("/manage-admin/backups/download-full")
+@admin_required
+def admin_download_full_backup():
+    """Download a portable snapshot containing SQLite records and uploaded media."""
+    handle = tempfile.NamedTemporaryFile(prefix="patamahali-full-", suffix=".zip", delete=False)
+    path = Path(handle.name)
+    handle.close()
+    try:
+        create_full_backup_archive(path)
+        audit("full_backup_archive_downloaded", "backup", path.name, "SQLite database plus listing, branding, promotion and private documents")
+        response = send_file(path, as_attachment=True, download_name=f"patamahali-full-recovery-{datetime.now().strftime('%Y%m%d-%H%M%S')}.zip", mimetype="application/zip", max_age=0)
+        response.call_on_close(lambda: path.unlink(missing_ok=True))
+        return response
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
 
 
 @app.route("/manage-admin/backups/<path:filename>")
@@ -2492,12 +3724,13 @@ def admin_restore_backup():
 def listing_media(filename):
     if Path(filename).name != filename or Path(filename).suffix.lower().lstrip(".") not in ALLOWED_IMAGE_EXTENSIONS:
         abort(404)
-    row = get_db().execute("SELECT id,images,status,approval_status,payment_status,property_verified FROM listings WHERE images LIKE ? LIMIT 1", (f"%{filename}%",)).fetchone()
+    row = get_db().execute("SELECT id,images,status,approval_status,payment_status,property_verified,is_sample FROM listings WHERE images LIKE ? LIMIT 1", (f"%{filename}%",)).fetchone()
     if not row:
         abort(404)
     owner = get_db().execute("SELECT verified,suspended FROM users WHERE id=(SELECT owner_id FROM listings WHERE id=?)", (row["id"],)).fetchone()
     # Photos for unapproved listings are visible only to the owning partner or admin.
-    if not (row["status"] == "available" and row["approval_status"] == "approved" and row["payment_status"] == "paid" and row["property_verified"] and owner and owner["verified"] and not owner["suspended"]):
+    is_sample = bool("is_sample" in row.keys() and row["is_sample"])
+    if not (row["status"] == "available" and row["approval_status"] == "approved" and row["payment_status"] == "paid" and not is_sample and not (owner and owner["suspended"]) and row["property_verified"] and owner and owner["verified"]):
         user = get_current_user()
         listing_owner = get_db().execute("SELECT owner_id FROM listings WHERE id=?", (row["id"],)).fetchone()
         if not user or (user["role"] != "admin" and user["id"] != listing_owner["owner_id"]):
@@ -2535,10 +3768,27 @@ def qr_response(url: str, filename: str):
     from io import BytesIO
     qr = qrcode.QRCode(version=None, error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=8, border=3)
     qr.add_data(url); qr.make(fit=True)
-    image = qr.make_image(fill_color="#102641", back_color="#FFFFFF")
+    image = qr.make_image(fill_color="#6A1B35", back_color="#FFFFFF")
     out = BytesIO(); image.save(out, format="PNG"); out.seek(0)
     return send_file(out, mimetype="image/png", download_name=f"{filename}.png", max_age=3600)
 
+
+
+@app.route("/partner/qr.png")
+@partner_required
+def partner_account_qr():
+    user = get_current_user()
+    if not user or user["suspended"]:
+        flash("This account cannot publish a public QR right now.", "warning")
+        return redirect(url_for("partner_dashboard"))
+    return qr_response(public_base().rstrip("/") + url_for("partner_public_profile", user_id=user["id"]), f"partner-{user['id']}")
+
+@app.route("/partners/<int:user_id>")
+def partner_public_profile(user_id):
+    partner = get_db().execute("SELECT id,full_name,business_name,role,created_at,verified FROM users WHERE id=? AND role IN ('owner','agent','host','business') AND suspended=0", (user_id,)).fetchone()
+    if not partner: abort(404)
+    listings = public_listings("l.owner_id=?", (user_id,), 100)
+    return render_template("partner_public_profile.html", partner=partner, listings=listings)
 
 @app.route("/promo-media/<path:filename>")
 def promo_media(filename):
@@ -2560,14 +3810,14 @@ def manifest():
         logo_src = url_for("branding_media", filename=uploaded_logo)
         logo_type = "image/webp" if uploaded_logo.lower().endswith(".webp") else "image/png" if uploaded_logo.lower().endswith(".png") else "image/jpeg"
     else:
-        logo_src, logo_type = url_for("icon_svg"), "image/svg+xml"
+        logo_src, logo_type = url_for("static", filename="img/patamahali-avatar.png"), "image/png"
     body = {
         "name": setting("site_name", "PataMahali"),
         "short_name": setting("site_name", "PataMahali")[:12],
         "description": setting("site_description", "Verified property marketplace"),
         "start_url": "/", "scope": "/", "display": "standalone",
-        "background_color": "#F2F4F7", "theme_color": "#0C1B2D",
-        "icons": [{"src": logo_src, "sizes": "any", "type": logo_type}],
+        "background_color": "#F7F5F0", "theme_color": "#242321",
+        "icons": [{"src": logo_src, "sizes": "512x512" if logo_type == "image/png" else "any", "type": logo_type, "purpose": "any maskable"}],
     }
     return app.response_class(json.dumps(body), mimetype="application/manifest+json")
 
@@ -2588,7 +3838,7 @@ def site_qr():
     qr = qrcode.QRCode(version=None, error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=8, border=4)
     qr.add_data(target)
     qr.make(fit=True)
-    image = qr.make_image(fill_color="#102641", back_color="#ffffff").convert("RGB")
+    image = qr.make_image(fill_color="#6A1B35", back_color="#ffffff").convert("RGB")
     output = BytesIO()
     image.save(output, format="PNG", optimize=True)
     output.seek(0)
@@ -2602,27 +3852,76 @@ def icon_svg():
     return send_from_directory(BASE_DIR / "static" / "img", "icon.svg", mimetype="image/svg+xml")
 
 
+@app.route("/favicon.ico")
+def favicon():
+    """Keep common browser favicon requests from producing unnecessary 404 errors."""
+    return redirect(url_for("icon_svg"), code=302)
+
+
 @app.route("/robots.txt")
 def robots_txt():
     base = public_base()
-    return app.response_class(f"User-agent: *\nDisallow: {ADMIN_ROOT}\nDisallow: /manage-admin/\nDisallow: /partner/\nDisallow: /login\nDisallow: /join\nSitemap: {base}/sitemap.xml\n", mimetype="text/plain")
+    # Do not block authentication-only URLs here: crawlers need to fetch their
+    # noindex X-Robots-Tag response. Real privacy is enforced by login_required,
+    # partner_required and admin_required, not by robots.txt.
+    return app.response_class(
+        f"User-agent: *\nAllow: /\nSitemap: {base}/sitemap.xml\n",
+        mimetype="text/plain",
+    )
 
 
 @app.route("/sitemap.xml")
 def sitemap_xml():
     from xml.sax.saxutils import escape
     base = public_base()
-    locs = [base + "/", base + "/homes", base + "/partners", base + "/places"]
+    # Core public destinations. Exclude sign-in, account, admin and legal utility
+    # URLs; the sitemap should focus on pages useful to property seekers.
+    locs = [
+        base + "/", base + "/homes", base + "/partners", base + "/places",
+        base + "/about", base + "/company", base + "/how-to-use", base + "/contact",
+        base + "/get-your-own-site",
+    ]
     for county, constituencies in COUNTY_CONSTITUENCIES.items():
         county_path = url_for("county_page", county_slug=slugify(county))
         locs.append(base + county_path)
         for constituency in constituencies:
             constituency_path = url_for("constituency_page", county_slug=slugify(county), constituency_slug=slugify(constituency))
             locs.append(base + constituency_path)
-    # Submit fine-area pages only when a real, public property listing supports them.
-    # The full local directory remains crawlable through county/constituency pages,
-    # while empty generated location pages stay out of the search-engine sitemap.
+    # Search-intent hubs for rentals, land, sale property, hospitality, commerce and warehouses.
+    for category_slug, category_info in SEO_CATEGORY_PAGES.items():
+        if category_info["category"] in visible_categories():
+            locs.append(base + url_for("property_search_page", category_slug=category_slug))
+    # Submit category/location combinations only when real active inventory supports them.
+    # Broad county and constituency directories remain available regardless of inventory.
     rows = public_listings(limit=10000)
+    listing_lastmod = {}
+    backed_county_categories = set()
+    backed_constituency_categories = set()
+    backed_area_categories = set()
+    for row in rows:
+        try:
+            changed = (row["updated_at"] or row["posted_at"] or "")[:10]
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", changed):
+                listing_lastmod[base + url_for("listing_detail", listing_id=row["id"])] = changed
+        except (KeyError, TypeError):
+            pass
+        if row["category"] in {info["category"] for info in SEO_CATEGORY_PAGES.values()}:
+            cat_slug = next((slug for slug, info in SEO_CATEGORY_PAGES.items() if info["category"] == row["category"]), None)
+            county_name = (row["county"] or "").strip()
+            con_name = (row["constituency"] or "").strip()
+            if cat_slug and county_name in COUNTY_CONSTITUENCIES:
+                backed_county_categories.add((cat_slug, county_name))
+                if con_name in COUNTY_CONSTITUENCIES[county_name]:
+                    backed_constituency_categories.add((cat_slug, county_name, con_name))
+                    exact_area = (row["local_area"] or row["ward"] or "").strip()
+                    if exact_area:
+                        backed_area_categories.add((cat_slug, county_name, con_name, exact_area))
+    for cat_slug, county_name in sorted(backed_county_categories):
+        locs.append(base + url_for("property_search_page", category_slug=cat_slug, county_slug=slugify(county_name)))
+    for cat_slug, county_name, con_name in sorted(backed_constituency_categories):
+        locs.append(base + url_for("property_search_page", category_slug=cat_slug, county_slug=slugify(county_name), constituency_slug=slugify(con_name)))
+    for cat_slug, county_name, con_name, exact_area in sorted(backed_area_categories):
+        locs.append(base + url_for("property_search_page", category_slug=cat_slug, county_slug=slugify(county_name), constituency_slug=slugify(con_name), area_slug=slugify(exact_area)))
     for row in rows:
         locs.append(base + url_for("listing_detail", listing_id=row["id"]))
         county = (row["county"] or "").strip()
@@ -2635,7 +3934,12 @@ def sitemap_xml():
             if ward and constituency and ward in ward_map(county).get(constituency, []):
                 locs.append(base + url_for("ward_page", county_slug=slugify(county), constituency_slug=slugify(constituency), ward_slug=slugify(ward)))
     locs = list(dict.fromkeys(locs))
-    xml = '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + "".join(f"<url><loc>{escape(loc)}</loc></url>" for loc in locs) + "</urlset>"
+    xml_urls = []
+    for loc in locs:
+        lastmod = listing_lastmod.get(loc)
+        extra = f"<lastmod>{escape(lastmod)}</lastmod>" if lastmod else ""
+        xml_urls.append(f"<url><loc>{escape(loc)}</loc>{extra}</url>")
+    xml = '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + "".join(xml_urls) + "</urlset>"
     return app.response_class(xml, mimetype="application/xml")
 
 
@@ -2644,38 +3948,94 @@ def sitemap_xml():
 def llms_txt():
     base = public_base()
     body = [
-        f"# {setting('site_name', 'PataMahali')}",
-        "", setting("site_description", "Kenya property discovery and listings."), "",
+        "# Toror Technology & Innovations Ltd",
+        "A Kenyan technology company building and operating practical digital products, web platforms and business software.",
+        "",
+        "## Company", f"- Company profile: {base}/company",
+        "- Company name variants: Toror Technology & Innovations Ltd; Toror Technology and Innovations Ltd; Toror TRT.",
+        "- Public Instagram profile: https://www.instagram.com/trtechnologyinnovations/",
+        "- PataMahali is a Kenya-focused property discovery platform operated by Toror Technology & Innovations Ltd.",
+        "- Denmart is an online supermarket platform associated with the Toror digital product portfolio: https://denmart.co.ke/",
+        "- Travel, tours and group retreats: https://travel.trorinovationstech.co.ke/",
+        "- OEdge rides, delivery and moving services: https://oedge.onrender.com/services",
+        "- TRT furniture and interiors: https://trt-isfa.onrender.com/",
+        "- Luxhari fashion and modelling: https://luxhari.onrender.com/",
+        "- Toror apps and downloads: https://apps.trorinovationstech.co.ke/",
+        "- Barcode tools: https://barcode.trorinovationstech.co.ke/",
+        "",
+        f"## {setting('site_name', 'PataMahali')}",
+        "", setting("site_description", "Kenya property marketplace for houses, rentals, land and commercial space."), "",
         "## Core pages", f"- Home: {base}/", f"- Search properties: {base}/homes",
+        f"- Get your own website or app: {base}/get-your-own-site",
         f"- All counties and place directory: {base}/places", f"- Property partners: {base}/partners",
+        *[f"- {info['label']}: {base}/property-search/{slug}" for slug, info in SEO_CATEGORY_PAGES.items()],
         "", "## Location coverage", "The directory includes all 47 Kenyan counties and their 290 constituencies, plus curated ward, estate, town, road and locality links where available. Exact localities can also be entered by property owners.",
         "", "## Listing trust", "A property photo on the home page may be illustrative. A property is advertised as a live listing only after it is submitted by a property partner and passes the platform's payment, identity, location and approval checks.",
         "", "## Contact", f"- Site: {base}/", f"- Privacy: {base}/privacy", f"- Terms: {base}/terms", ""
     ]
     return app.response_class("\n".join(body), mimetype="text/plain")
 
+
+def record_site_error(status_code, error):
+    """Keep a concise private record of failures without copying submitted form data."""
+    try:
+        key = session.get("user_id")
+        detail = (str(error or "Request failed") or "Request failed")[:900]
+        get_db().execute(
+            "INSERT INTO site_errors(status_code,method,path,endpoint,details,user_id,user_agent,created_at,status) VALUES(?,?,?,?,?,?,?,?, 'open')",
+            (int(status_code), request.method[:12], request.path[:500], (request.endpoint or "")[:160], detail, key, request.headers.get("User-Agent", "")[:240], now_iso())
+        )
+    except Exception as logging_error:
+        print(f"Could not persist site error: {logging_error}")
+
+@app.route("/manage-admin/errors")
+@admin_required
+def admin_errors():
+    status = request.args.get("status", "open")
+    if status not in {"open", "resolved", "all"}: status = "open"
+    clauses, params = [], []
+    if status != "all": clauses.append("status=?"); params.append(status)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    conn = get_db()
+    errors = conn.execute("SELECT * FROM site_errors" + where + " ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, id DESC LIMIT 500", tuple(params)).fetchall()
+    counts = {"open": conn.execute("SELECT COUNT(*) FROM site_errors WHERE status='open'").fetchone()[0], "all": conn.execute("SELECT COUNT(*) FROM site_errors").fetchone()[0]}
+    return render_template("admin_errors.html", errors=errors, status=status, counts=counts)
+
+@app.post("/manage-admin/errors/<int:error_id>/resolve")
+@admin_required
+def admin_error_resolve(error_id):
+    get_db().execute("UPDATE site_errors SET status='resolved',resolved_at=? WHERE id=?", (now_iso(), error_id))
+    audit("site_error_resolved", "site_error", error_id)
+    flash("Error marked as reviewed. The record is retained for your audit history.", "success")
+    return redirect(url_for("admin_errors", status=request.args.get("status", "open")))
+
 @app.errorhandler(413)
 def too_large(_error):
+    record_site_error(413, _error)
     return render_template("error.html", code=413, message="That upload is too large. Please reduce the file size and try again."), 413
 
 
 @app.errorhandler(403)
 def forbidden(error):
+    record_site_error(403, error)
     return render_template("error.html", code=403, message=getattr(error, "description", "You do not have access to this page.")), 403
 
 
 @app.errorhandler(404)
 def not_found(_error):
+    record_site_error(404, _error)
     return render_template("error.html", code=404, message="We could not find that page or the listing is not publicly available."), 404
 
 
 @app.errorhandler(400)
 def bad_request(error):
+    record_site_error(400, error)
     return render_template("error.html", code=400, message=getattr(error, "description", "Please refresh and try again.")), 400
 
 
 @app.errorhandler(500)
 def server_error(error):
+    record_site_error(500, error)
     # Log detail for owner/developer, keep internal exception data out of visitor pages.
     print(f"Internal server error: {error}")
     return render_template("error.html", code=500, message="Something went wrong. Please try again."), 500

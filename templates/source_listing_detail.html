@@ -2,11 +2,10 @@
 {% block title %}{{ item['title'] }} in {{ item['location_name'] }} | PataMahali{% endblock %}
 {% block meta_description %}{{ item['title'] }} in {{ item['location_name'] }}. View property photographs, layout details and monthly rent on PataMahali.{% endblock %}
 {% block social_image %}{% if photos %}<meta property="og:image" content="{{ photos[0]['src'] }}"><meta property="og:image:alt" content="{{ item['title']|e }}">{% endif %}{% endblock %}
-{% block head %}<meta name="robots" content="{{ 'noindex,nofollow,noarchive' if admin_preview else 'index,follow,max-image-preview:large' }}"><link rel="canonical" href="{{ canonical_url }}">{% if photos %}<meta property="og:title" content="{{ item['title']|e }} | PataMahali"><meta property="og:description" content="{{ item['title']|e }} in {{ item['location_name']|e }}. View photos and property details on PataMahali.">{% endif %}{% endblock %}
+{% block head %}<meta name="robots" content="index,follow,max-image-preview:large"><link rel="canonical" href="{{ canonical_url }}">{% if photos %}<meta property="og:title" content="{{ item['title']|e }} | PataMahali"><meta property="og:description" content="{{ item['title']|e }} in {{ item['location_name']|e }}. View photos and property details on PataMahali.">{% endif %}{% endblock %}
 {% block content %}
-<div class="page-shell breadcrumb source-breadcrumb"><a href="{{ url_for('index') }}">Home</a><span>/</span><a href="{{ url_for('homes', category=item['category']) }}">{{ category_label }}</a><span>/</span><span>{{ item['title'] }}</span></div>
+<div class="page-shell breadcrumb source-breadcrumb"><a href="{{ url_for('index') }}">Home</a><span>/</span><a href="{{ url_for('homes', category='residential') }}">Rentals</a><span>/</span><span>{{ item['title'] }}</span></div>
 <section class="page-shell detail-layout source-detail-layout">
-  {% if admin_preview %}<div class="privacy-banner" style="grid-column:1/-1"><strong>Private preview</strong><p>This property is not publicly searchable. It will remain private until all four permission, availability, advertiser-authority and location checks pass and the 14-day freshness window is started.</p></div>{% endif %}
   <div class="detail-main">
     {% if photos %}
     <div class="property-gallery source-property-gallery" data-property-gallery>
@@ -30,14 +29,14 @@
       </dialog>
     </div>
     {% else %}
-    <div class="gallery-main source-no-photo"><div class="image-placeholder"><strong>Photos on the full advert</strong><a class="button button-small button-primary" href="{{ item['source_url'] }}" target="_blank" rel="noopener noreferrer">View source photos ↗</a></div></div>
+    <div class="gallery-main source-no-photo"><div class="image-placeholder">Photos unavailable</div></div>
     {% endif %}
 
     <div class="detail-heading source-detail-heading">
       <div><span class="eyebrow">{{ item['property_type'] }}</span><h1>{{ item['title'] }}</h1><p class="detail-location">{{ item['location_name'] }}</p></div>
       <div class="detail-price source-detail-price" data-source-detail-price><strong>{{ money(item['price_amount']) }}</strong><small>{{ item['price_period'] }}</small></div>
     </div>
-    <div class="verification-row">{% if admin_preview %}<span class="date-tag">Private administrator preview · not published</span>{% elif item['public_source_lead'] %}<span class="source-checked-tag">✓ Advert checked</span><span class="date-tag">Checked {{ item['source_checked_at'] }}</span>{% else %}<span class="verified-tag">✓ PataMahali checked</span>{% endif %}{% if item['bedrooms'] is not none and item['bedrooms'] > 0 %}<span class="date-tag">{{ item['bedrooms'] }} bedroom{{ '' if item['bedrooms']==1 else 's' }}</span>{% elif item['bedrooms'] == 0 %}<span class="date-tag">Studio / bedsitter</span>{% endif %}{% if item['bathrooms'] %}<span class="date-tag">{{ item['bathrooms'] }} bathroom{{ '' if item['bathrooms']==1 else 's' }}</span>{% endif %}</div>
+    <div class="verification-row"><span class="verified-tag">✓ Details checked</span>{% if item['bedrooms'] is not none %}<span class="date-tag">{{ item['bedrooms'] }} bedroom{{ '' if item['bedrooms']==1 else 's' }}</span>{% endif %}{% if item['bathrooms'] %}<span class="date-tag">{{ item['bathrooms'] }} bathroom{{ '' if item['bathrooms']==1 else 's' }}</span>{% endif %}</div>
 
     {% if unit_options %}
     <section class="detail-section source-unit-section">
@@ -60,9 +59,8 @@
       <div class="fact-item"><small>County</small><strong>{{ item['county'] }}</strong></div>
       <div class="fact-item"><small>Location</small><strong>{{ item['local_area'] or item['location_name'] }}</strong></div>
     </div>
-    {% if item['description'] %}<section class="detail-section"><h2>About this property</h2><p class="preserve-lines">{{ item['description'] }}</p></section>{% endif %}
-    {% if item['public_source_lead'] %}<section class="source-advert-notice" aria-label="Source advert information"><strong>Advert checked against the original listing</strong><p>PataMahali checked this advert page on {{ item['source_checked_at'] }}. This is not an ownership, agent-authority or physical-inspection verification. Prices and availability can change; confirm directly with the advertiser before travelling or paying.</p><a class="button button-primary" href="{{ item['source_url'] }}" target="_blank" rel="noopener noreferrer">View full advert &amp; contact advertiser ↗</a></section>{% endif %}
-    <section class="detail-section source-more-homes"><a class="button button-outline" href="{{ url_for('homes', category=item['category'], location=item['local_area'] or item['county']) }}">More properties in {{ item['local_area'] or item['county'] }}</a></section>
+    {% if item['description'] %}<section class="detail-section"><h2>About this home</h2><p class="preserve-lines">{{ item['description'] }}</p></section>{% endif %}
+    <section class="detail-section source-more-homes"><a class="button button-outline" href="{{ url_for('homes', category='residential', location=item['local_area'] or item['county']) }}">More homes in {{ item['local_area'] or item['county'] }}</a></section>
   </div>
   <aside class="detail-sidebar source-detail-sidebar">
     <div class="partner-card source-summary-card">
@@ -72,16 +70,6 @@
       <div class="detail-partner-facts"><div><small>Bedrooms</small><strong data-summary-bedrooms>{{ item['bedrooms'] if item['bedrooms'] is not none else 'Studio' }}</strong></div><div><small>Bathrooms</small><strong data-summary-bathrooms>{{ item['bathrooms'] if item['bathrooms'] else '—' }}</strong></div></div>
       
     </div>
-    {% if item['public_source_lead'] %}
-    <div class="partner-card source-contact-card"><span class="eyebrow">Advertiser contact</span><a class="button button-primary" href="{{ item['source_url'] }}" target="_blank" rel="noopener noreferrer">View advert &amp; contact advertiser ↗</a><p class="small muted">Contact details are available on the full advert.</p></div>
-    {% elif item['contact_phone'] or item['contact_email'] %}
-    <div class="partner-card source-contact-card">
-      <span class="eyebrow">Contact the advertiser</span>
-      {% if item['contact_phone'] %}<a class="button button-primary" href="https://wa.me/{{ item['contact_phone']|replace('+','')|replace(' ','')|replace('-','')|replace('(','')|replace(')','') }}" target="_blank" rel="noopener noreferrer">WhatsApp advertiser</a><a href="tel:{{ item['contact_phone']|replace(' ','')|replace('-','') }}">{{ item['contact_phone'] }}</a>{% endif %}
-      {% if item['contact_email'] %}<a href="mailto:{{ item['contact_email'] }}">{{ item['contact_email'] }}</a>{% endif %}
-    </div>
-    {% endif %}
-    {% if not item['public_source_lead'] %}<p class="small muted">A PataMahali checked label records the documented listing checks completed on this site. It is not a title deed search or a guarantee of legal ownership. Verify documents and payment details independently.</p>{% else %}<p class="small muted">Open the full advert to confirm current terms and contact details.</p>{% endif %}
   </aside>
 </section>
 {% endblock %}
