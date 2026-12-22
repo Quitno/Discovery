@@ -1709,13 +1709,15 @@ def _activate_local_gallery_assets():
                     # fallback only after the primary and remote fallbacks fail.
                     card["fallback3"] = local_url
         fallback = fallback_for_category.get(section.get("category"), "/static/img/property-scenes/apartment-building.webp")
-        for card_index, card in enumerate(section.get("cards", [])):
+        cards = section.get("cards", [])
+        for card_index, card in enumerate(cards):
             if card.get("fallback3", "").startswith("/static/img/gallery/"):
                 continue
-            if cached_in_section:
-                card["fallback3"] = cached_in_section[card_index % len(cached_in_section)]
-            else:
-                card["fallback3"] = fallback
+            # Do not send every failed card to one identical stock image. Use a
+            # different photo from this same category rail as the final fallback.
+            next_card = cards[(card_index + 1) % len(cards)] if len(cards) > 1 else {}
+            next_photo = str(next_card.get("src") or "")
+            card["fallback3"] = next_photo if next_photo and next_photo != card.get("src") else fallback
     return PHOTO_SECTIONS
 
 

@@ -2848,3 +2848,16 @@ body.landing-body .pm-network-section,body.landing-body .pm-search-discovery {di
 .source-photo-admin-form{margin:16px 0 24px}
 .source-gallery-remove-form{display:grid;gap:12px}
 @media(max-width:800px){.source-detail-layout{grid-template-columns:minmax(0,1fr)}.source-summary-card{position:static}.source-photo-stage{padding:0 5px 8px}.source-photo-stage>img{height:65dvh}}
+
+
+/* Blue source-advert status: confirms a current advert page check only. */
+.source-checked-tag{display:inline-flex;align-items:center;gap:4px;padding:5px 8px;border:1px solid #b9d8ff;border-radius:999px;background:#eaf4ff!important;color:#1558a6!important;font-size:.72rem;font-weight:800;line-height:1.15;white-space:nowrap}
+.source-open-advert{font-size:.76rem;font-weight:750;color:#165ea9}
+.source-no-card-photo{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:7px;min-height:100%;padding:18px;text-align:center}
+.source-no-card-photo small{font-size:.75rem;color:var(--muted)}
+.source-advert-notice{display:grid;gap:10px;margin:24px 0;padding:18px;border:1px solid #bfdbfe;border-left:4px solid #287bd1;border-radius:14px;background:#f2f8ff;color:#163a63}
+.source-advert-notice strong{font-size:1rem}
+.source-advert-notice p{margin:0;color:#375775;line-height:1.55;font-size:.9rem}
+.source-advert-notice .button{justify-self:start}
+.source-advert-notice a:not(.button){color:#1558a6}
+@media(max-width:620px){.source-advert-notice{padding:14px}.source-advert-notice .button{width:100%;justify-content:center}}

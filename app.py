@@ -59,7 +59,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 BASE_DIR = Path(__file__).resolve().parent
 configured_data_dir = Path(os.environ.get("DATA_DIR", "/var/data" if (os.environ.get("RENDER_SERVICE_ID") or os.environ.get("RENDER")) else str(BASE_DIR / "instance")))
-BUILD_ID = "seo-analytics-v2-20261222"
+BUILD_ID = "source-inventory-v3-20261222"
 try:
     configured_data_dir.mkdir(parents=True, exist_ok=True)
     DATA_DIR = configured_data_dir
@@ -622,6 +622,8 @@ def init_db() -> None:
                 "import_batch": "TEXT NOT NULL DEFAULT ''",
                 "verified_at": "TEXT NOT NULL DEFAULT ''",
                 "fresh_until": "TEXT NOT NULL DEFAULT ''",
+                "public_source_lead": "INTEGER NOT NULL DEFAULT 0",
+                "lead_expires_at": "TEXT NOT NULL DEFAULT ''",
             },
         }
         for table, columns in migrations.items():
@@ -669,21 +671,42 @@ def init_db() -> None:
                 # re-creating an advert deliberately deleted by the administrator.
                 conn.execute("UPDATE source_listings SET description=?,unit_options=? WHERE source_key=?",
                              (public_description, json.dumps(unit_options, ensure_ascii=False), item["source_key"]))
+                if item.get("public_source_lead"):
+                    checked_text = str(item.get("source_checked_at") or "")
+                    try:
+                        checked_date = datetime.fromisoformat(checked_text.replace("Z", "+00:00")).date()
+                    except (TypeError, ValueError):
+                        checked_date = datetime.now(timezone.utc).date()
+                    lead_fresh_until = (datetime.combine(checked_date, datetime.min.time(), tzinfo=timezone.utc) + timedelta(days=14)).replace(hour=23, minute=59, second=59).isoformat()
+                    lead_expires_at = (datetime.combine(checked_date, datetime.min.time(), tzinfo=timezone.utc) + timedelta(days=60)).replace(hour=23, minute=59, second=59).isoformat()
+                    conn.execute("UPDATE source_listings SET public_source_lead=1,source_checked_at=?,fresh_until=?,lead_expires_at=? WHERE source_key=?",
+                                 (checked_text, lead_fresh_until, lead_expires_at, item["source_key"]))
                 continue
+            lead_days = 60
+            checked_text = str(item.get("source_checked_at") or "")
+            try:
+                checked_date = datetime.fromisoformat(checked_text.replace("Z", "+00:00")).date()
+            except (TypeError, ValueError):
+                checked_date = datetime.now(timezone.utc).date()
+            lead_fresh_until = (datetime.combine(checked_date, datetime.min.time(), tzinfo=timezone.utc) + timedelta(days=14)).replace(hour=23, minute=59, second=59).isoformat()
+            lead_expires_at = (datetime.combine(checked_date, datetime.min.time(), tzinfo=timezone.utc) + timedelta(days=lead_days)).replace(hour=23, minute=59, second=59).isoformat()
+            is_public_source_lead = int(bool(item.get("public_source_lead", False)))
             conn.execute("""INSERT OR IGNORE INTO source_listings(
                 source_key,category,property_type,title,description,price_amount,price_period,
                 bedrooms,bathrooms,floor_area,location_name,county,local_area,image_url,
                 source_url,source_name,advertiser,source_reference,source_added_at,
-                source_checked_at,gallery_images,unit_options,active,display_order,created_at,updated_at
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)""", (
-                item["source_key"], "residential", item["property_type"], item["title"],
+                source_checked_at,gallery_images,unit_options,active,display_order,created_at,updated_at,
+                public_source_lead,lead_expires_at,fresh_until,import_batch
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?,?)""", (
+                item["source_key"], item.get("category", "residential"), item["property_type"], item["title"],
                 public_description, item["price_amount"], item["price_period"],
-                item["bedrooms"], item["bathrooms"], item["floor_area"],
-                item["location_name"], item["county"], item["local_area"], item["image_url"],
-                item["source_url"], item["source_name"], item["advertiser"],
-                item["source_reference"], item["source_added_at"], item["source_checked_at"],
+                item.get("bedrooms"), item.get("bathrooms"), item.get("floor_area", ""),
+                item["location_name"], item["county"], item.get("local_area", ""), item.get("image_url", ""),
+                item["source_url"], item["source_name"], item.get("advertiser", ""),
+                item.get("source_reference", ""), item.get("source_added_at", ""), checked_text,
                 "[]", json.dumps(unit_options, ensure_ascii=False),
-                item["display_order"], seeded_at, seeded_at
+                item.get("display_order", 0), seeded_at, seeded_at,
+                is_public_source_lead, lead_expires_at, lead_fresh_until, "pata-source-batch-2026-12-22"
             ))
             conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?, '1')", (seed_marker,))
         # The prior default was 14 days; switch that default to the requested one-month term.
@@ -1563,22 +1586,11 @@ def build_discovery_previews(category="residential", property_type="", limit=Non
             "land_sale": "/static/img/property-scenes/residential-land.webp",
             "property_sale": "/static/img/property-scenes/apartment-building.webp",
         }.get(category, "/static/img/property-scenes/neighbourhood-hero.webp")
-        # Public discovery photography must be served from this application's
-        # local image cache or its bundled category scenes. Never hotlink a
-        # third-party property advert image from the gallery.
-        local_photo = ""
-        for candidate in (source.get("src", ""), source.get("fallback3", ""), fallback3):
-            if isinstance(candidate, str) and candidate.startswith("/static/img/"):
-                candidate_path = BASE_DIR / candidate.lstrip("/")
-                if candidate_path.is_file():
-                    local_photo = candidate
-                    break
-        if not local_photo:
-            local_photo = "/static/img/property-scenes/apartment-building.webp"
         results.append({
             "title": title, "area": area, "local_type": local_type,
-            "label": source.get("label", title), "src": local_photo,
-            "category": category,
+            "label": source.get("label", title), "src": source.get("src", ""),
+            "fallback": source.get("fallback", ""), "fallback2": source.get("fallback2", ""),
+            "fallback3": fallback3, "unverified": True, "category": category,
         })
     requested_area = (location_filter or "").strip().casefold()
     if requested_area:
@@ -1715,11 +1727,39 @@ def source_local_photo_count(item) -> int:
 
 
 def is_source_listing_public(item) -> bool:
-    """A source advert is public only after all four checks and a current 14-day term."""
+    """Check public source-advert leads separately from owner-authorised imports.
+
+    A source lead badge means the linked advert was inspected recently; it does
+    not mean PataMahali has verified ownership, agent authority or the property.
+    """
     try:
+        if not item or int(item["active"] or 0) != 1:
+            return False
+        if int(item["public_source_lead"] or 0) == 1:
+            now_text = now_iso()
+            try:
+                checked_date = datetime.fromisoformat(str(item["source_checked_at"] or "").replace("Z", "+00:00")).date()
+            except (TypeError, ValueError):
+                return False
+            age_days = (datetime.now(timezone.utc).date() - checked_date).days
+            source_url = str(item["source_url"] or "").strip()
+            parsed_source = urlparse(source_url)
+            return bool(
+                0 <= age_days <= 14
+                and str(item["fresh_until"] or "") > now_text
+                and str(item["lead_expires_at"] or "") > now_text
+                and parsed_source.scheme in {"http", "https"}
+                and bool(parsed_source.netloc)
+                and bool(str(item["source_name"] or "").strip())
+                and bool(str(item["title"] or "").strip())
+                and float(item["price_amount"] or 0) > 0
+                and bool(str(item["location_name"] or "").strip())
+                and bool(str(item["county"] or "").strip())
+            )
+        # This is the separate, stronger lane for listings with documented
+        # republication permission and completed property/advertiser checks.
         return bool(
-            item and int(item["active"] or 0) == 1
-            and int(item["permission_granted"] or 0) == 1
+            int(item["permission_granted"] or 0) == 1
             and int(item["availability_confirmed"] or 0) == 1
             and int(item["advertiser_authorized"] or 0) == 1
             and int(item["location_confirmed"] or 0) == 1
@@ -1747,11 +1787,13 @@ def source_public_listings(category: str, property_type: str = "", q: str = "", 
         allowed = [category]
     else:
         return []
+    now_text = now_iso()
+    checked_since = (datetime.now(timezone.utc) - timedelta(days=14)).date().isoformat()
+    owner_verified_clause = "(public_source_lead=0 AND permission_granted=1 AND availability_confirmed=1 AND advertiser_authorized=1 AND location_confirmed=1 AND permission_notes<>'' AND verified_at<>'' AND fresh_until>? AND (contact_phone<>'' OR contact_email<>''))"
+    source_lead_clause = "(public_source_lead=1 AND source_checked_at>=? AND fresh_until>? AND lead_expires_at>? AND source_name<>'' AND source_url LIKE 'https://%')"
     clauses = ["active=1", "category IN (" + ",".join("?" for _ in allowed) + ")",
-               "permission_granted=1", "availability_confirmed=1", "advertiser_authorized=1",
-               "location_confirmed=1", "permission_notes<>''", "verified_at<>''", "fresh_until<>''",
-               "fresh_until>?", "price_amount>0", "location_name<>''", "(contact_phone<>'' OR contact_email<>'')"]
-    params = list(allowed) + [now_iso()]
+               "price_amount>0", "location_name<>''", f"({owner_verified_clause} OR {source_lead_clause})"]
+    params = list(allowed) + [now_text, checked_since, now_text, now_text]
     if category == "student_accommodation":
         student_terms = ("hostel", "student", "dorm", "mabweni", "campus")
         clauses.append("(" + " OR ".join("lower(title) LIKE ? OR lower(description) LIKE ? OR lower(property_type) LIKE ?" for _ in student_terms) + ")")
@@ -2006,9 +2048,7 @@ def homes():
         source_photo_map=source_photo_map,
         source_inventory_count=len(source_results), seo_page_title=seo_page_title,
         seo_meta_description=seo_meta_description,
-        preview_cards=build_discovery_previews(category, property_type, limit=None, location_filter=""),
-        show_preview_cards=not any((q, location, min_price, max_price, min_beds)),
-        q=raw_q, category=category, property_type=property_type,
+        preview_cards=[], show_preview_cards=False, q=raw_q, category=category, property_type=property_type,
         location=location, min_price=min_price, max_price=max_price, bedrooms=min_beds,
         types=CATEGORY_META.get(category, {}).get("types", []),
         sorted_by_distance=bool(user_lat and user_lon), fuzzy_used=fuzzy_used,
@@ -2309,7 +2349,12 @@ def property_search_page(category_slug: str, county_slug: str | None = None, con
     enabled = visible_categories()
     category_links = [{"slug": slug, "label": item["label"], "count": item["category"]} for slug, item in SEO_CATEGORY_PAGES.items() if slug != category_slug and (item["category"] == "all" or item["category"] == "student_accommodation" or item["category"] in enabled)]
     photo_section = next((section for section in PHOTO_SECTIONS if section["category"] == category and not section.get("type")), None) if category in CATEGORY_META else None
-    hero_photo = photo_section["cards"][0] if photo_section and photo_section.get("cards") else None
+    hero_cards = list(photo_section.get("cards", [])) if photo_section else []
+    # Give each county / constituency / locality page its own stable photo choice.
+    # This avoids repeating one identical hero image across the entire directory.
+    hero_key = "|".join(str(value or "") for value in (category, county, constituency, area_name))
+    hero_index = int(hashlib.sha256(hero_key.encode("utf-8")).hexdigest()[:8], 16) % len(hero_cards) if hero_cards else 0
+    hero_photo = hero_cards[hero_index] if hero_cards else None
     canonical_url = public_base() + request.path
     page_faqs = [
         ("How do I confirm a property is available?", "Contact the named owner, agent or accommodation provider directly. Availability can change, so confirm the price, viewing or booking terms before making arrangements."),
@@ -3383,6 +3428,39 @@ def admin_verify_imported_property(item_id: int):
         flash("PataMahali checked: property published for 14 days. Reconfirm availability before the freshness period ends.", "success")
     else:
         flash("The property remains private. Complete all four checks, add permission evidence, a real price, county/location, contact and a local photograph.", "warning")
+    return redirect(url_for("admin_source_listings"))
+
+
+@app.post("/manage-admin/source-listings/<int:item_id>/refresh")
+@admin_required
+def admin_refresh_source_advert(item_id: int):
+    """Manually renew the 14-day freshness window after an admin reopens the source advert."""
+    item = get_db().execute("SELECT * FROM source_listings WHERE id=?", (item_id,)).fetchone()
+    if not item:
+        abort(404)
+    if int(item["public_source_lead"] or 0) != 1:
+        flash("Only source-advert leads use this refresh action. Owner-authorised records use the four-check workflow.", "warning")
+        return redirect(url_for("admin_source_listings"))
+    if not request.form.get("confirm_still_live"):
+        flash("Confirm that you reopened the source advert and it is still live before refreshing it.", "warning")
+        return redirect(url_for("admin_source_listings"))
+    try:
+        expires = datetime.fromisoformat(str(item["lead_expires_at"] or "").replace("Z", "+00:00"))
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        expires = datetime.min.replace(tzinfo=timezone.utc)
+    checked_at_dt = datetime.now(timezone.utc).replace(microsecond=0)
+    if expires <= checked_at_dt:
+        flash("This advert has reached its 60-day maximum. Add a newly checked advert instead of extending the old one.", "warning")
+        return redirect(url_for("admin_source_listings"))
+    checked_at = checked_at_dt.isoformat()
+    fresh_until = min(checked_at_dt + timedelta(days=14), expires).isoformat()
+    get_db().execute("UPDATE source_listings SET source_checked_at=?,fresh_until=?,updated_at=? WHERE id=?",
+                     (checked_at, fresh_until, checked_at, item_id))
+    audit("source_advert_refreshed", "source_listing", item_id,
+          "Administrator reopened the source advert and confirmed it was still live; freshness renewed for up to 14 days")
+    flash("Advert check refreshed for up to 14 days. The original 60-day maximum expiry has not changed.", "success")
     return redirect(url_for("admin_source_listings"))
 
 
