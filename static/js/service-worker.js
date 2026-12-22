@@ -1,8 +1,11 @@
-const CACHE_NAME = 'patamahali-shell-v12';
+const CACHE_NAME = 'patamahali-shell-v15';
 const SHELL_ASSETS = [
-  '/static/css/style.css?v=20261020h',
-  '/static/js/app.js?v=20261020h',
+  '/static/css/style.css?v=20261102-gallery-network-r16',
+  '/static/js/app.js?v=20261102-gallery-network-r16',
   '/icon.svg',
+  '/favicon.ico',
+  '/static/img/patamahali-avatar.png',
+  '/static/icons/favicon.svg',
   '/static/img/property-scenes/neighbourhood-hero.webp',
   '/static/img/property-scenes/modern-interior.webp',
   '/static/img/property-scenes/apartment-building.webp',
