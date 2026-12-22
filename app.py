@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import csv
+import io
+import ipaddress
 import math
 import os
 import secrets
@@ -16,7 +19,7 @@ import random
 from difflib import SequenceMatcher
 from collections import Counter
 from datetime import datetime, timedelta, timezone
-from functools import wraps
+from functools import wraps, lru_cache
 from pathlib import Path
 from urllib.parse import urlparse, quote_plus
 
@@ -28,6 +31,7 @@ from flask import (
 )
 from markupsafe import Markup
 from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.datastructures import FileStorage
 from werkzeug.utils import secure_filename
 # Materialize the compressed gallery on services that use dashboard build commands
 # instead of the repository's render.yaml. The regular Render build has already
@@ -45,6 +49,7 @@ if not any(_pm_gallery_dir.glob("*.webp")):
         print(f"WARNING: PataMahali gallery cache could not be built at startup: {_pm_gallery_exc}")
 PHOTO_SECTIONS = _pm_photo_rails.PHOTO_SECTIONS
 from source_listings import SOURCE_PROPERTY_SEEDS, SOURCE_PUBLIC_DESCRIPTIONS, SOURCE_UNIT_OPTIONS
+from search_intent import interpret_search, normalize_text
 from places import (
     COUNTY_CONSTITUENCIES, COUNTY_SUMMARIES, FINE_AREAS, all_known_localities,
     county_by_slug, county_fine_areas, constituency_by_slug, selector_data,
@@ -54,6 +59,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 BASE_DIR = Path(__file__).resolve().parent
 configured_data_dir = Path(os.environ.get("DATA_DIR", "/var/data" if (os.environ.get("RENDER_SERVICE_ID") or os.environ.get("RENDER")) else str(BASE_DIR / "instance")))
+BUILD_ID = "seo-analytics-v2-20261222"
 try:
     configured_data_dir.mkdir(parents=True, exist_ok=True)
     DATA_DIR = configured_data_dir
@@ -183,13 +189,25 @@ PRICE_PERIODS = ["per month", "per night", "per day", "per year", "total price",
 # existing Kenya location hierarchy; pages without live matches are kept out of
 # the index until there is useful inventory, rather than manufacturing fake listings.
 SEO_CATEGORY_PAGES = {
-    "homes-for-rent": {"category": "residential", "label": "Houses and Homes for Rent", "short": "Rentals", "description": "Start house hunting in Kenya: search houses to rent, rooms to let, bedsitters, studio flats, apartments, furnished rentals and family homes. Narrow by county, constituency, ward, estate and neighbourhood, then compare real listing details and asking prices."},
-    "hotels-and-short-stays": {"category": "short_stay", "label": "Hotels, BnBs and Short Stays", "short": "Hotels & stays", "description": "Find hotel rooms, guest houses, holiday homes, BnBs and serviced apartments across Kenya. Explore locations and review real listing details before contacting a host."},
-    "shops-and-commercial-property": {"category": "commercial", "label": "Shops, Offices and Commercial Property", "short": "Commercial space", "description": "Search shops, stalls, offices, showrooms, restaurants and other business premises across Kenya. Refine by county, constituency and exact local area."},
-    "warehouses-and-godowns": {"category": "industrial", "label": "Warehouses, Godowns and Industrial Space", "short": "Industrial space", "description": "Explore warehouses, godowns, storage units, industrial yards, workshops and logistics facilities in Kenya. Compare location, floor area, access and asking price."},
-    "land-and-plots-for-sale": {"category": "land_sale", "label": "Land and Plots for Sale", "short": "Land & plots", "description": "Find land for sale in Kenya, buy a plot, or compare residential plots, agricultural or farm land, commercial plots and industrial land. Narrow by county, constituency, ward, estate or neighbourhood, and check location and ownership information before paying."},
-    "houses-and-property-for-sale": {"category": "property_sale", "label": "Houses, Apartments and Property for Sale", "short": "Property for sale", "description": "Find a house to buy in Kenya, compare homes for sale, flats, apartments, apartment blocks, commercial buildings and investment property. Search by county, constituency, ward and neighbourhood, and compare the details supplied by each advertiser."},
+    "real-estate-kenya": {"category": "all", "label": "Real Estate and Property in Kenya", "short": "Real estate", "description": "Explore property and real estate in Kenya, including houses and rooms to rent, furnished accommodation, hotels, land and plots, homes for sale, shops, offices, warehouses and student housing. Search by county, town, estate or neighbourhood and contact the advertiser for current details."},
+    "rentals-kenya": {"category": "residential", "label": "Houses, Rooms and Bedsitters for Rent", "short": "Rentals", "description": "Find houses to rent, rooms to let, bedsitters, single rooms, studio flats, apartments, maisonettes, townhouses and affordable homes across Kenya. Search by county, estate and neighbourhood, then compare the advertised rent and details supplied by each landlord or agent."},
+    "airbnb-kenya": {"category": "short_stay", "label": "Airbnb and Short-Stay Accommodation in Kenya", "short": "Airbnb & stays", "description": "Explore Airbnb-style stays, furnished apartments, daily and nightly rentals, holiday homes, serviced apartments and homestays across Kenya. Check the location, accommodation details, price and host information before arranging a stay."},
+    "property-for-sale-kenya": {"category": "property_sale", "label": "Houses, Apartments and Property for Sale", "short": "Property for sale", "description": "Search houses, apartments, maisonettes, townhouses, villas, buildings and investment property for sale in Kenya. Compare advertised prices, location and property details, and independently verify ownership and transaction documents before paying."},
+    "land-for-sale-kenya": {"category": "land_sale", "label": "Land, Plots and Farms for Sale", "short": "Land & plots", "description": "Explore residential plots, agricultural land, farms, commercial plots and other land parcels for sale across Kenya. Compare location, acreage, asking price and the details supplied by each advertiser. Independently verify title, boundaries and restrictions before any payment."},
+    "commercial-property-kenya": {"category": "commercial", "label": "Shops, Offices and Commercial Property", "short": "Commercial space", "description": "Search shops, stalls, offices, showrooms, restaurant space, workshops and other commercial premises in Kenya. Narrow by county, town and neighbourhood, then confirm rent, permitted use, access and other terms with the advertiser."},
+    "student-accommodation-kenya": {"category": "student_accommodation", "label": "Student Accommodation, Hostels and Campus Housing", "short": "Student housing", "description": "Find student rooms, hostels, campus accommodation, bedsitters and shared housing near colleges and universities in Kenya. Compare the location, room type, rent, facilities and distance to campus, and confirm availability directly with the accommodation provider."},
+    "hotels-guesthouses-kenya": {"category": "short_stay", "label": "Hotels, Guest Houses and Lodges in Kenya", "short": "Hotels & guest houses", "description": "Discover hotel rooms, guest houses, guesthouses, lodges, BnBs, motels, resorts and serviced accommodation across Kenya. Review the advertised location, room details and price, then confirm availability and booking terms with the host."},
+    "warehouses-godowns-kenya": {"category": "industrial", "label": "Warehouses, Godowns and Industrial Space", "short": "Warehouses & godowns", "description": "Search warehouses, godowns, storage facilities, industrial yards, workshops, factory space and logistics premises across Kenya. Compare location, floor area, access and asking price, then confirm suitability and terms with the advertiser."},
 }
+SEO_CATEGORY_ALIASES = {
+    "homes-for-rent": "rentals-kenya",
+    "hotels-and-short-stays": "hotels-guesthouses-kenya",
+    "shops-and-commercial-property": "commercial-property-kenya",
+    "warehouses-and-godowns": "warehouses-godowns-kenya",
+    "land-and-plots-for-sale": "land-for-sale-kenya",
+    "houses-and-property-for-sale": "property-for-sale-kenya",
+}
+
 # Indicative planning ranges for a new website/app request. These are estimates,
 # not binding quotes; the final scope and price are confirmed with the requester.
 SITE_BUILD_TYPES = {
@@ -580,15 +598,30 @@ def init_db() -> None:
                 "is_sample": "INTEGER NOT NULL DEFAULT 0",
                 "admin_rank": "INTEGER NOT NULL DEFAULT 0",
             },
-            "source_listings": {
-                "gallery_images": "TEXT NOT NULL DEFAULT '[]'",
-                "unit_options": "TEXT NOT NULL DEFAULT '[]'",
-            },
             "visitor_sessions": {
                 "visit_count": "INTEGER NOT NULL DEFAULT 1",
                 "last_visit_at": "TEXT NOT NULL DEFAULT ''",
                 "contact_name": "TEXT NOT NULL DEFAULT ''",
                 "contact_phone": "TEXT NOT NULL DEFAULT ''",
+                "traffic_class": "TEXT NOT NULL DEFAULT 'legacy_unknown'",
+                "engaged": "INTEGER NOT NULL DEFAULT 0",
+                "engaged_at": "TEXT NOT NULL DEFAULT ''",
+                "network_fingerprint": "TEXT NOT NULL DEFAULT ''",
+                "user_agent_hash": "TEXT NOT NULL DEFAULT ''",
+            },
+            "source_listings": {
+                "gallery_images": "TEXT NOT NULL DEFAULT '[]'",
+                "unit_options": "TEXT NOT NULL DEFAULT '[]'",
+                "permission_granted": "INTEGER NOT NULL DEFAULT 0",
+                "availability_confirmed": "INTEGER NOT NULL DEFAULT 0",
+                "advertiser_authorized": "INTEGER NOT NULL DEFAULT 0",
+                "location_confirmed": "INTEGER NOT NULL DEFAULT 0",
+                "permission_notes": "TEXT NOT NULL DEFAULT ''",
+                "contact_phone": "TEXT NOT NULL DEFAULT ''",
+                "contact_email": "TEXT NOT NULL DEFAULT ''",
+                "import_batch": "TEXT NOT NULL DEFAULT ''",
+                "verified_at": "TEXT NOT NULL DEFAULT ''",
+                "fresh_until": "TEXT NOT NULL DEFAULT ''",
             },
         }
         for table, columns in migrations.items():
@@ -1112,12 +1145,77 @@ def device_label(user_agent: str) -> str:
     return "Unknown"
 
 
+_SEARCH_CRAWLER_TOKENS = (
+    "googlebot", "google-inspectiontool", "bingbot", "msnbot", "duckduckbot",
+    "baiduspider", "yandexbot", "slurp", "facebookexternalhit", "facebot",
+    "twitterbot", "linkedinbot", "pinterestbot", "applebot", "telegrambot",
+)
+_AI_CRAWLER_TOKENS = (
+    "gptbot", "chatgpt-user", "oai-searchbot", "claudebot", "claude-user",
+    "anthropic-ai", "perplexitybot", "bytespider", "cohere-ai", "meta-externalagent",
+)
+_AUTOMATION_TOKENS = (
+    "headless", "phantomjs", "selenium", "playwright", "puppeteer", "scrapy",
+    "python-requests", "python-urllib", "aiohttp", "curl/", "wget/", "go-http-client",
+    "httpclient", "libwww-perl", "mechanize", "bot/", "spider/", "crawler/",
+)
+
+
+def classify_traffic(user_agent: str) -> str:
+    ua = (user_agent or "").strip().lower()
+    if not ua:
+        return "suspected_automation"
+    if any(token in ua for token in _AI_CRAWLER_TOKENS):
+        return "ai_crawler"
+    if any(token in ua for token in _SEARCH_CRAWLER_TOKENS):
+        return "known_crawler"
+    if any(token in ua for token in _AUTOMATION_TOKENS):
+        return "suspected_automation"
+    return "human_candidate"
+
+
+def _analytics_hash(purpose: str, value: str) -> str:
+    material = f"pata-analytics-v2:{purpose}:{value}".encode("utf-8", "ignore")
+    return hmac.new(app.secret_key.encode("utf-8"), material, hashlib.sha256).hexdigest()
+
+
+def analytics_fingerprints(user_agent: str):
+    """Return keyed fingerprints only; raw IP addresses are never persisted."""
+    address = (request.remote_addr or "unknown").strip()
+    try:
+        ip = ipaddress.ip_address(address)
+        # Use a full address as input to the keyed hash; the hash cannot be reversed
+        # from the analytics table and is not shown to dashboard users.
+        address = ip.compressed
+    except ValueError:
+        address = "unknown"
+    ua = (user_agent or "")[:500]
+    return _analytics_hash("network", address), _analytics_hash("ua", ua)
+
+
+def _classify_high_volume_sweep(conn, network_fingerprint: str, user_agent_hash: str, now_text: str):
+    if not network_fingerprint or not user_agent_hash:
+        return
+    since = (datetime.now(timezone.utc) - timedelta(minutes=5)).replace(microsecond=0).isoformat()
+    stats = conn.execute("""SELECT COUNT(DISTINCT s.visitor_key) AS browsers,
+        COUNT(e.id) AS events, COUNT(DISTINCT e.path) AS paths
+        FROM visitor_sessions s LEFT JOIN visitor_events e ON e.visitor_key=s.visitor_key AND e.event_type='page_view'
+        WHERE s.network_fingerprint=? AND s.user_agent_hash=? AND s.first_seen>=?""",
+        (network_fingerprint, user_agent_hash, since)).fetchone()
+    # Conservative signal: many fresh browser IDs, many requests, and a wide path
+    # sweep in five minutes. This is only a suspected-automation classification.
+    if stats and stats["browsers"] >= 12 and stats["events"] >= 24 and stats["paths"] >= 8:
+        conn.execute("UPDATE visitor_sessions SET traffic_class='suspected_automation' WHERE network_fingerprint=? AND user_agent_hash=? AND first_seen>=? AND traffic_class='human_candidate'",
+                     (network_fingerprint, user_agent_hash, since))
+
+
 @app.after_request
 def record_page_view(response):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("Permissions-Policy", "geolocation=(self), camera=(), microphone=()")
+    response.headers["X-PataMahali-Build"] = BUILD_ID
     if request.path.startswith(("/manage-admin", ADMIN_ROOT, "/partner/", "/login", "/join")):
         response.headers["Cache-Control"] = "no-store"
     admin_root_path = ADMIN_ROOT.rstrip("/") or "/"
@@ -1127,16 +1225,14 @@ def record_page_view(response):
         or request.path == "/manage-admin"
         or request.path.startswith("/manage-admin/")
     )
-    # Authentication-only pages should not appear in search results. Keep these
-    # URLs crawlable so search engines can read this header; robots.txt is not
-    # an access-control mechanism and would prevent crawlers from seeing noindex.
-    is_private_account_traffic = (
-        is_admin_traffic
-        or request.path.startswith(("/partner/", "/login", "/join"))
-    )
+    is_private_account_traffic = is_admin_traffic or request.path.startswith(("/partner/", "/login", "/join"))
     if is_private_account_traffic:
         response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
-    if (not is_admin_traffic and request.method == "GET" and response.status_code < 400 and request.endpoint not in {
+    # The parameter-driven finder is a tool, not a page to index in all of its
+    # possible combinations. Curated category and property-detail pages are indexed.
+    if request.path == "/homes" or (request.path.startswith("/homes/") and request.method == "GET"):
+        response.headers["X-Robots-Tag"] = "noindex, follow"
+    if (not is_private_account_traffic and request.method == "GET" and response.status_code == 200 and response.mimetype == "text/html" and request.endpoint not in {
         "static", "manifest", "service_worker", "icon_svg", "favicon", "robots_txt", "sitemap_xml", "qr_platform", "listing_qr", "promo_media"
     }):
         try:
@@ -1157,6 +1253,9 @@ def record_page_view(response):
                     referrer = ""
             account_phone = normalize_visitor_phone(user["phone"] or "") if user else ""
             account_name = (user["full_name"] or "") if user else ""
+            user_agent = request.headers.get("User-Agent", "")[:500]
+            traffic_class = classify_traffic(user_agent)
+            network_fingerprint, user_agent_hash = analytics_fingerprints(user_agent)
             if existing:
                 try:
                     last_seen_dt = datetime.fromisoformat(existing["last_seen"])
@@ -1167,25 +1266,25 @@ def record_page_view(response):
                 last_visit_at = now_text if new_visit or not existing["last_visit_at"] else existing["last_visit_at"]
                 known_phone = account_phone or existing["contact_phone"] or ""
                 known_name = account_name or existing["contact_name"] or ""
-                # Admin page visits are not counted as public visits. Existing admin browsers are
-                # still updated so they remain labelled as administration traffic.
+                # Legacy rows deliberately retain their unknown historical label.
+                next_class = existing["traffic_class"] if existing["traffic_class"] == "legacy_unknown" else traffic_class
                 get_db().execute(
-                    "UPDATE visitor_sessions SET user_id=?,role=?,last_seen=?,last_path=?,referrer=?,device=?,page_views=page_views+1,visit_count=?,last_visit_at=?,contact_phone=?,contact_name=? WHERE visitor_key=?",
-                    (user["id"] if user else existing["user_id"], role, now_text, request.path[:500], referrer, device_label(request.headers.get("User-Agent", "")), visit_count, last_visit_at, known_phone, known_name, visitor_key),
+                    "UPDATE visitor_sessions SET user_id=?,role=?,last_seen=?,last_path=?,referrer=?,device=?,page_views=page_views+1,visit_count=?,last_visit_at=?,contact_phone=?,contact_name=?,traffic_class=?,network_fingerprint=CASE WHEN network_fingerprint='' THEN ? ELSE network_fingerprint END,user_agent_hash=CASE WHEN user_agent_hash='' THEN ? ELSE user_agent_hash END WHERE visitor_key=?",
+                    (user["id"] if user else existing["user_id"], role, now_text, request.path[:500], referrer, device_label(user_agent), visit_count, last_visit_at, known_phone, known_name, next_class, network_fingerprint, user_agent_hash, visitor_key),
                 )
             else:
                 get_db().execute(
-                    "INSERT INTO visitor_sessions(visitor_key,user_id,role,first_seen,last_seen,last_path,referrer,device,page_views,visit_count,last_visit_at,contact_phone,contact_name) VALUES(?,?,?,?,?,?,?,?,1,1,?,?,?)",
-                    (visitor_key, user["id"] if user else None, role, now_text, now_text, request.path[:500], referrer, device_label(request.headers.get("User-Agent", "")), now_text, account_phone, account_name),
+                    "INSERT INTO visitor_sessions(visitor_key,user_id,role,first_seen,last_seen,last_path,referrer,device,page_views,visit_count,last_visit_at,contact_phone,contact_name,traffic_class,network_fingerprint,user_agent_hash) VALUES(?,?,?,?,?,?,?,?,1,1,?,?,?,?,?,?)",
+                    (visitor_key, user["id"] if user else None, role, now_text, now_text, request.path[:500], referrer, device_label(user_agent), now_text, account_phone, account_name, traffic_class, network_fingerprint, user_agent_hash),
                 )
             get_db().execute(
                 "INSERT INTO visitor_events(visitor_key,user_id,event_type,path,details,created_at) VALUES(?,?,?,?,?,?)",
                 (visitor_key, user["id"] if user else None, "page_view", request.path[:500], role, now_text),
             )
+            if traffic_class == "human_candidate" and not (user and user["role"] in {"admin", "owner", "agent", "host", "business"}):
+                _classify_high_volume_sweep(get_db(), network_fingerprint, user_agent_hash, now_text)
         except Exception as exc:
             print(f"Visitor analytics not recorded: {exc}")
-    # Retain an anonymous first-party visitor key for 180 days so repeat visits
-    # from this browser do not inflate unique-visitor counts. Cookie is HttpOnly.
     stable_key = current_visitor_key()
     if stable_key and not is_admin_traffic:
         response.set_cookie(
@@ -1553,6 +1652,32 @@ def _fuzzy_search_score(query: str, searchable_text: str) -> float:
     return 0.0
 
 
+@lru_cache(maxsize=1)
+def _searchable_location_names():
+    names = set(COUNTY_CONSTITUENCIES)
+    for county in COUNTY_CONSTITUENCIES:
+        names.update(all_known_localities(county))
+    # Common Kenyan town and locality names that are used as broad searches even
+    # where a county data set represents the area under a constituency name.
+    names.update({"Nairobi", "Mombasa", "Kisumu", "Nakuru", "Eldoret", "Thika", "Ruiru", "Juja", "Kitengela", "Naivasha", "Malindi", "Diani", "Watamu", "Nyeri", "Meru", "Embu", "Garissa", "Kakamega", "Bungoma", "Kericho", "Nanyuki", "Voi", "Kilifi", "Machakos", "Athi River", "Mlolongo", "Ongata Rongai"})
+    return tuple(sorted((name for name in names if name), key=lambda value: len(normalize_text(value)), reverse=True))
+
+
+def extract_known_location(query: str):
+    """Split a recognised county/town/estate from residual property keywords."""
+    normalized = normalize_text(query)
+    for name in _searchable_location_names():
+        term = normalize_text(name)
+        if not term:
+            continue
+        pattern = re.compile(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])")
+        if pattern.search(normalized):
+            remainder = pattern.sub(" ", normalized)
+            remainder = re.sub(r"\s+", " ", remainder).strip()
+            return name, remainder
+    return "", normalized
+
+
 def _listing_search_text(row) -> str:
     category_label = CATEGORY_META.get(row["category"], {}).get("label", "")
     return " ".join(str(row[key] or "") for key in (
@@ -1560,13 +1685,66 @@ def _listing_search_text(row) -> str:
     )) + " " + category_label
 
 
+def source_local_photo_count(item) -> int:
+    """Count locally processed gallery images; remote image URLs are not enough."""
+    try:
+        saved = json.loads(item["gallery_images"] or "[]")
+    except (TypeError, ValueError, KeyError):
+        return 0
+    if not isinstance(saved, list):
+        return 0
+    count = 0
+    for photo in saved:
+        if not isinstance(photo, dict):
+            continue
+        filename = str(photo.get("file") or "")
+        if filename and Path(filename).name == filename and (SOURCE_LISTING_UPLOAD_DIR / filename).is_file():
+            count += 1
+    return count
+
+
+def is_source_listing_public(item) -> bool:
+    """A source advert is public only after all four checks and a current 14-day term."""
+    try:
+        return bool(
+            item and int(item["active"] or 0) == 1
+            and int(item["permission_granted"] or 0) == 1
+            and int(item["availability_confirmed"] or 0) == 1
+            and int(item["advertiser_authorized"] or 0) == 1
+            and int(item["location_confirmed"] or 0) == 1
+            and bool(str(item["permission_notes"] or "").strip())
+            and bool(str(item["verified_at"] or "").strip())
+            and bool(str(item["fresh_until"] or "").strip())
+            and str(item["fresh_until"]) > now_iso()
+            and float(item["price_amount"] or 0) > 0
+            and bool(str(item["location_name"] or "").strip())
+            and bool(str(item["contact_phone"] or item["contact_email"] or "").strip())
+            and source_local_photo_count(item) > 0
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def source_public_listings(category: str, property_type: str = "", q: str = "", location: str = "",
                            min_price: str = "", max_price: str = "", min_beds: str = ""):
     """Return third-party source adverts separately from PataMahali-verified stock."""
-    if category != "residential":
+    if category == "all":
+        allowed = list(CATEGORY_META)
+    elif category == "student_accommodation":
+        allowed = ["residential", "short_stay"]
+    elif category in CATEGORY_META:
+        allowed = [category]
+    else:
         return []
-    clauses = ["active=1", "category=?"]
-    params = [category]
+    clauses = ["active=1", "category IN (" + ",".join("?" for _ in allowed) + ")",
+               "permission_granted=1", "availability_confirmed=1", "advertiser_authorized=1",
+               "location_confirmed=1", "permission_notes<>''", "verified_at<>''", "fresh_until<>''",
+               "fresh_until>?", "price_amount>0", "location_name<>''", "(contact_phone<>'' OR contact_email<>'')"]
+    params = list(allowed) + [now_iso()]
+    if category == "student_accommodation":
+        student_terms = ("hostel", "student", "dorm", "mabweni", "campus")
+        clauses.append("(" + " OR ".join("lower(title) LIKE ? OR lower(description) LIKE ? OR lower(property_type) LIKE ?" for _ in student_terms) + ")")
+        params.extend([f"%{term}%" for term in student_terms for _ in range(3)])
     if property_type:
         # Keep externally sourced homes aligned with the original finder types.
         if property_type.casefold() in {"2-bedroom apartment", "two-bedroom apartment"}:
@@ -1607,7 +1785,7 @@ def source_public_listings(category: str, property_type: str = "", q: str = "", 
             pass
     sql = "SELECT * FROM source_listings WHERE " + " AND ".join(clauses)
     sql += " ORDER BY display_order ASC, source_checked_at DESC, id DESC LIMIT 100"
-    return get_db().execute(sql, tuple(params)).fetchall()
+    return [row for row in get_db().execute(sql, tuple(params)).fetchall() if is_source_listing_public(row)]
 
 
 def source_photo_entries(item):
@@ -1644,72 +1822,118 @@ def source_unit_options(item):
 
 @app.route("/property/<int:item_id>")
 def source_listing_detail(item_id: int):
-    item = get_db().execute("SELECT * FROM source_listings WHERE id=? AND active=1", (item_id,)).fetchone()
+    item = get_db().execute("SELECT * FROM source_listings WHERE id=?", (item_id,)).fetchone()
     if not item:
+        abort(404)
+    user = get_current_user()
+    admin_preview = bool(user and user["role"] == "admin")
+    public_listing = is_source_listing_public(item)
+    if not public_listing and not admin_preview:
         abort(404)
     photos = source_photo_entries(item)
     unit_options = source_unit_options(item)
     canonical_url = public_base() + request.path
-    return render_template("source_listing_detail.html", item=item, photos=photos,
-                           unit_options=unit_options, canonical_url=canonical_url)
+    response = render_template("source_listing_detail.html", item=item, photos=photos,
+                               unit_options=unit_options, canonical_url=canonical_url,
+                               admin_preview=admin_preview and not public_listing,
+                               category_label=CATEGORY_META.get(item["category"], {}).get("label", "Properties"))
+    if not public_listing:
+        response = app.make_response(response)
+        response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+    return response
 
 
 @app.route("/homes")
 def homes():
-    q = request.args.get("q", "").strip()[:120]
-    category = request.args.get("category", "residential").strip() or "residential"
+    raw_q = request.args.get("q", "").strip()[:120]
+    q = raw_q
+    category_arg = request.args.get("category", "").strip()
+    category = category_arg or "residential"
     property_type = request.args.get("type", "").strip()
     location = request.args.get("location", "").strip()[:120]
     min_price = request.args.get("min_price", "").strip()
     max_price = request.args.get("max_price", "").strip()
     min_beds = request.args.get("bedrooms", "").strip()
     category_meta = visible_categories()
-    if category not in category_meta:
+
+    # Understand common property intent even when the visitor types it into the
+    # general search box instead of opening a category first.
+    interpreted = interpret_search(raw_q) if raw_q else {"intent": "", "category": "", "cleaned_query": ""}
+    intent = interpreted.get("intent", "")
+    if intent:
+        category = interpreted.get("category") or category
+        q = interpreted.get("cleaned_query", "")
+        if category == "short_stay" and not property_type:
+            raw_lower = normalize_text(raw_q)
+            if "hotel" in raw_lower:
+                property_type = "Hotel room"
+            elif "guest house" in raw_lower or "guesthouse" in raw_lower:
+                property_type = "Guest house"
+            elif "bnb" in raw_lower and "airbnb" not in raw_lower:
+                property_type = "BnB"
+    # Extract a known Kenyan county, town, constituency, ward or estate from a
+    # free-text query, leaving any remaining descriptive terms for text matching.
+    extracted_location, remaining_terms = extract_known_location(q)
+    if extracted_location:
+        if not location:
+            location = extracted_location
+        q = remaining_terms
+    category_is_special = category in {"all", "student_accommodation"}
+    if category not in category_meta and not category_is_special:
         category = "residential" if "residential" in category_meta else (next(iter(category_meta), ""))
         property_type = ""
+
     base_clauses, base_params = [], []
-    if category in category_meta:
-        base_clauses.append("l.category=?"); base_params.append(category)
-    else:
+    if category == "all":
         active_keys = list(category_meta)
         if active_keys:
             base_clauses.append("l.category IN (" + ",".join("?" for _ in active_keys) + ")")
             base_params.extend(active_keys)
         else:
             base_clauses.append("1=0")
+    elif category == "student_accommodation":
+        student_categories = [key for key in ("residential", "short_stay") if key in category_meta]
+        if student_categories:
+            base_clauses.append("l.category IN (" + ",".join("?" for _ in student_categories) + ")")
+            base_params.extend(student_categories)
+            student_fields = ("l.title", "l.description", "l.property_type", "l.amenities", "l.location_name")
+            student_terms = ["lower(COALESCE(" + field + ",'')) LIKE ?" for field in student_fields for _ in ("hostel", "student", "dorm", "mabweni", "campus")]
+            base_clauses.append("(" + " OR ".join(student_terms) + ")")
+            base_params.extend([f"%{term}%" for _field in student_fields for term in ("hostel", "student", "dorm", "mabweni", "campus")])
+        else:
+            base_clauses.append("1=0")
+    elif category in category_meta:
+        base_clauses.append("l.category=?")
+        base_params.append(category)
+    else:
+        base_clauses.append("1=0")
     if property_type:
-        base_clauses.append("l.property_type=?"); base_params.append(property_type)
+        base_clauses.append("l.property_type=?")
+        base_params.append(property_type)
+    valid_min = valid_max = None
     if min_price:
         try:
-            value = max(0, float(min_price)); base_clauses.append("l.price_amount>=?"); base_params.append(value)
+            valid_min = max(0, float(min_price))
         except ValueError:
             min_price = ""
     if max_price:
         try:
-            value = max(0, float(max_price)); base_clauses.append("l.price_amount<=?"); base_params.append(value)
+            valid_max = max(0, float(max_price))
         except ValueError:
             max_price = ""
-    if min_price and max_price:
-        try:
-            if float(min_price) > float(max_price):
-                min_price, max_price = max_price, min_price
-                # Rebuild the price clauses in the correct order.
-                base_clauses = [c for c in base_clauses if c not in {"l.price_amount>=?", "l.price_amount<=?"}]
-                base_params = [v for v in base_params if not isinstance(v, (float, int)) or True]
-                base_clauses.extend(["l.price_amount>=?", "l.price_amount<=?"])
-                # Preserve all non-price values by reconstructing from filters above.
-                base_params = []
-                if category in category_meta:
-                    base_params.append(category)
-                else:
-                    base_params.extend(list(category_meta))
-                if property_type: base_params.append(property_type)
-                base_params.extend([float(min_price), float(max_price)])
-        except ValueError:
-            pass
+    if valid_min is not None and valid_max is not None and valid_min > valid_max:
+        valid_min, valid_max = valid_max, valid_min
+        min_price, max_price = str(valid_min), str(valid_max)
+    if valid_min is not None:
+        base_clauses.append("l.price_amount>=?")
+        base_params.append(valid_min)
+    if valid_max is not None:
+        base_clauses.append("l.price_amount<=?")
+        base_params.append(valid_max)
     if min_beds:
         try:
-            base_clauses.append("COALESCE(l.bedrooms,0)>=?"); base_params.append(int(min_beds))
+            base_clauses.append("COALESCE(l.bedrooms,0)>=?")
+            base_params.append(int(min_beds))
         except ValueError:
             min_beds = ""
     base_where = " AND ".join(base_clauses)
@@ -1744,14 +1968,16 @@ def homes():
         except (ValueError, TypeError):
             user_lat, user_lon = "", ""
     details = {
-        "q": q, "category": category, "type": property_type, "location": location,
+        "q": q, "raw_q": raw_q, "intent": intent, "category": category, "type": property_type,
+        "location": location, "extracted_location": extracted_location,
         "min_price": min_price, "max_price": max_price, "bedrooms": min_beds,
         "count": len(results), "fuzzy_used": fuzzy_used,
         "no_match": not bool(results), "sort_nearby": bool(user_lat and user_lon),
     }
     log_event("property_search", request.path, json.dumps(details))
     source_results = source_public_listings(category, property_type, q, location, min_price, max_price, min_beds)
-    show_preview_cards = not any((q, location, min_price, max_price, min_beds))
+    # Do not substitute illustrative photos for live property inventory. Search
+    # results contain only current listings; empty categories show a clear notice.
     if category == "residential":
         search_place = location[:55].strip()
         if search_place:
@@ -1769,10 +1995,11 @@ def homes():
         source_photo_map=source_photo_map,
         source_inventory_count=len(source_results), seo_page_title=seo_page_title,
         seo_meta_description=seo_meta_description,
-        preview_cards=build_discovery_previews(category, property_type, limit=None, location_filter=""), show_preview_cards=show_preview_cards, q=q, category=category, property_type=property_type,
+        preview_cards=[], show_preview_cards=False, q=raw_q, category=category, property_type=property_type,
         location=location, min_price=min_price, max_price=max_price, bedrooms=min_beds,
         types=CATEGORY_META.get(category, {}).get("types", []),
         sorted_by_distance=bool(user_lat and user_lon), fuzzy_used=fuzzy_used,
+        search_intent=intent, extracted_location=extracted_location,
         category_meta=category_meta,
         photo_section=(next((section for section in PHOTO_SECTIONS if section["category"] == category and section.get("type") == property_type), None) if property_type else next((section for section in PHOTO_SECTIONS if section["category"] == category and not section.get("type")), None)) or next((section for section in PHOTO_SECTIONS if section["category"] == category), None),
         external_searches=external_property_searches(" ".join(x for x in (q, location) if x), category),
@@ -1963,16 +2190,42 @@ def place_area_page(county_slug: str, area_slug: str):
         constituency=constituency, parent_slug=slugify(constituency), area_cards=[], wards=[],
         nearby_constituencies=[], canonical_url=public_base() + request.path)
 
+@app.route("/real-estate-kenya", defaults={"category_slug": "real-estate-kenya"})
+@app.route("/rentals-kenya", defaults={"category_slug": "rentals-kenya"})
+@app.route("/airbnb-kenya", defaults={"category_slug": "airbnb-kenya"})
+@app.route("/property-for-sale-kenya", defaults={"category_slug": "property-for-sale-kenya"})
+@app.route("/land-for-sale-kenya", defaults={"category_slug": "land-for-sale-kenya"})
+@app.route("/commercial-property-kenya", defaults={"category_slug": "commercial-property-kenya"})
+@app.route("/student-accommodation-kenya", defaults={"category_slug": "student-accommodation-kenya"})
+@app.route("/hotels-guesthouses-kenya", defaults={"category_slug": "hotels-guesthouses-kenya"})
+@app.route("/warehouses-godowns-kenya", defaults={"category_slug": "warehouses-godowns-kenya"})
 @app.route("/property-search/<category_slug>")
 @app.route("/property-search/<category_slug>/<county_slug>")
 @app.route("/property-search/<category_slug>/<county_slug>/<constituency_slug>")
 @app.route("/property-search/<category_slug>/<county_slug>/<constituency_slug>/<area_slug>")
 def property_search_page(category_slug: str, county_slug: str | None = None, constituency_slug: str | None = None, area_slug: str | None = None):
+    # Keep established category URLs working but move their primary entry pages
+    # to the nine short, explicit search-intent URLs.
+    if category_slug in SEO_CATEGORY_ALIASES:
+        target_slug = SEO_CATEGORY_ALIASES[category_slug]
+        if county_slug:
+            target = "/property-search/" + target_slug + "/" + county_slug
+            if constituency_slug:
+                target += "/" + constituency_slug
+                if area_slug:
+                    target += "/" + area_slug
+            return redirect(target, code=301)
+        return redirect("/" + target_slug, code=301)
     page = SEO_CATEGORY_PAGES.get(category_slug)
     if not page:
         abort(404)
     category = page["category"]
-    if category not in visible_categories():
+    enabled = visible_categories()
+    if category not in enabled and category not in {"all", "student_accommodation"}:
+        abort(404)
+    if category == "all" and not enabled:
+        abort(404)
+    if category == "student_accommodation" and not any(x in enabled for x in ("residential", "short_stay")):
         abort(404)
     county = county_by_slug(county_slug) if county_slug else None
     if county_slug and not county:
@@ -1991,7 +2244,22 @@ def property_search_page(category_slug: str, county_slug: str | None = None, con
             area_name = next((ward for ward in ward_map(county).get(constituency, []) if slugify(ward) == slugify(area_slug)), None)
         if not area_name:
             abort(404)
-    clauses, params = ["l.category=?"], [category]
+    clauses, params = [], []
+    if category == "all":
+        active_keys = list(enabled)
+        clauses.append("l.category IN (" + ",".join("?" for _ in active_keys) + ")")
+        params.extend(active_keys)
+    elif category == "student_accommodation":
+        student_categories = [key for key in ("residential", "short_stay") if key in enabled]
+        clauses.append("l.category IN (" + ",".join("?" for _ in student_categories) + ")")
+        params.extend(student_categories)
+        student_terms = ("hostel", "student", "dorm", "mabweni", "campus")
+        text_fields = ("l.title", "l.description", "l.property_type", "l.amenities", "l.location_name")
+        clauses.append("(" + " OR ".join("lower(COALESCE(" + field + ",'')) LIKE ?" for field in text_fields for _ in student_terms) + ")")
+        params.extend([f"%{term}%" for _field in text_fields for term in student_terms])
+    else:
+        clauses.append("l.category=?")
+        params.append(category)
     if county:
         clauses.append("l.county=?"); params.append(county)
     if constituency:
@@ -2026,18 +2294,30 @@ def property_search_page(category_slug: str, county_slug: str | None = None, con
     if county and not constituency:
         constituency_cards = [{"name": name, "slug": slugify(name)} for name in COUNTY_CONSTITUENCIES.get(county, [])]
     enabled = visible_categories()
-    category_links = [{"slug": slug, "label": item["label"], "count": item["category"]} for slug, item in SEO_CATEGORY_PAGES.items() if slug != category_slug and item["category"] in enabled]
-    photo_section = next((section for section in PHOTO_SECTIONS if section["category"] == category and not section.get("type")), None)
+    category_links = [{"slug": slug, "label": item["label"], "count": item["category"]} for slug, item in SEO_CATEGORY_PAGES.items() if slug != category_slug and (item["category"] == "all" or item["category"] == "student_accommodation" or item["category"] in enabled)]
+    photo_section = next((section for section in PHOTO_SECTIONS if section["category"] == category and not section.get("type")), None) if category in CATEGORY_META else None
     hero_photo = photo_section["cards"][0] if photo_section and photo_section.get("cards") else None
     canonical_url = public_base() + request.path
+    page_faqs = [
+        ("How do I confirm a property is available?", "Contact the named owner, agent or accommodation provider directly. Availability can change, so confirm the price, viewing or booking terms before making arrangements."),
+        ("Does a PataMahali check replace title or legal verification?", "No. A PataMahali checked label describes the platform's stated listing checks. Independently verify land or property ownership, documents, boundaries and the person receiving payment."),
+        ("Can I search outside Nairobi?", "Yes. PataMahali's location directory covers counties, constituencies and supported local areas across Kenya. Search by county, town, estate or neighbourhood."),
+        ("How can I advertise a property?", "Property owners and authorised agents can register, submit a property and provide the requested contact and verification information. A listing is not public until the platform's approval requirements are completed."),
+    ]
+    faq_schema = {"@context": "https://schema.org", "@type": "FAQPage", "mainEntity": [
+        {"@type": "Question", "name": q, "acceptedAnswer": {"@type": "Answer", "text": a}} for q, a in page_faqs
+    ]}
     # Don't index empty, nearly-identical category/location combinations. The main
     # county and constituency directory pages remain indexable and discoverable.
     allow_index = (county is None) or bool(listings)
+    if county is None:
+        allow_index = True
     return render_template("property_search_page.html", page=page, category=category, county=county,
         constituency=constituency, area_name=area_name, place_name=place_name, listings=listings, seo_title=seo_title,
         description=description, canonical_url=canonical_url, allow_index=allow_index,
         nearby_areas=nearby_areas, wards=wards, constituency_cards=constituency_cards,
-        category_links=category_links, counties=sorted(COUNTY_CONSTITUENCIES.keys()), hero_photo=hero_photo)
+        category_links=category_links, counties=sorted(COUNTY_CONSTITUENCIES.keys()), hero_photo=hero_photo,
+        page_faqs=page_faqs, faq_schema=faq_schema)
 
 
 @app.route("/listing/<int:listing_id>")
@@ -2911,6 +3191,7 @@ def remove_orphaned_source_uploads(filenames):
 
 
 @app.route("/manage-admin/source-listings", methods=["GET", "POST"])
+@app.route("/manage-admin/imported-properties", methods=["GET", "POST"])
 @admin_required
 def admin_source_listings():
     if request.method == "POST":
@@ -2926,13 +3207,170 @@ def admin_source_listings():
                 old_files.extend(photo.get("file") for photo in old_gallery if isinstance(photo, dict) and photo.get("file"))
             deleted = get_db().execute("DELETE FROM source_listings").rowcount
             remove_orphaned_source_uploads(old_files)
-            audit("source_inventory_cleared", "source_listings", 0, f"Removed {deleted} source-checked adverts")
-            flash(f"Removed {deleted} imported properties. They will not be re-added on restart.", "success")
+            audit("source_inventory_cleared", "source_listings", 0, f"Removed {deleted} source adverts")
+            flash(f"Removed {deleted} imported properties. Partner-submitted listings were not changed.", "success")
+        elif action == "import_csv":
+            csv_file = request.files.get("csv_file")
+            zip_file = request.files.get("photos_zip")
+            uploaded_files = []
+            imported = 0
+            skipped = []
+            batch_id = uuid.uuid4().hex
+            photo_bytes = {}
+            try:
+                if not csv_file or not csv_file.filename or Path(secure_filename(csv_file.filename)).suffix.lower() != ".csv":
+                    raise ValueError("Choose a CSV inventory file.")
+                csv_bytes = csv_file.read(5 * 1024 * 1024 + 1)
+                if len(csv_bytes) > 5 * 1024 * 1024:
+                    raise ValueError("The CSV file must be no larger than 5 MB.")
+                if zip_file and zip_file.filename:
+                    if Path(secure_filename(zip_file.filename)).suffix.lower() != ".zip":
+                        raise ValueError("Property photographs must be supplied as a ZIP archive.")
+                    zip_bytes = zip_file.read(100 * 1024 * 1024 + 1)
+                    if len(zip_bytes) > 100 * 1024 * 1024:
+                        raise ValueError("The photo ZIP must be no larger than 100 MB.")
+                    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
+                        entries = [info for info in archive.infolist() if not info.is_dir()]
+                        if len(entries) > 3000:
+                            raise ValueError("The ZIP archive contains too many files.")
+                        total_uncompressed = sum(info.file_size for info in entries)
+                        if total_uncompressed > 100 * 1024 * 1024:
+                            raise ValueError("The expanded photo archive must be no larger than 100 MB.")
+                        for info in entries:
+                            member = Path(info.filename.replace("\\", "/"))
+                            if member.is_absolute() or ".." in member.parts:
+                                continue
+                            basename = secure_filename(member.name)
+                            ext = basename.rsplit(".", 1)[-1].lower() if "." in basename else ""
+                            if ext not in ALLOWED_IMAGE_EXTENSIONS or info.file_size <= 0 or info.file_size > MAX_FILE_BYTES:
+                                continue
+                            content = archive.read(info)
+                            photo_bytes.setdefault(basename.casefold(), content)
+                text_data = csv_bytes.decode("utf-8-sig")
+                reader = csv.DictReader(io.StringIO(text_data))
+                if not reader.fieldnames:
+                    raise ValueError("The CSV file needs a header row.")
+                headers = {str(h or "").strip().casefold() for h in reader.fieldnames}
+                required_headers = {"title", "category", "property_type", "price_amount", "price_period", "location_name", "county", "advertiser"}
+                if not required_headers.issubset(headers):
+                    missing = ", ".join(sorted(required_headers - headers))
+                    raise ValueError(f"CSV is missing required column(s): {missing}.")
+                conn = get_db()
+                for row_number, raw in enumerate(reader, start=2):
+                    if row_number > 251:
+                        skipped.append("Import capped at 250 property rows.")
+                        break
+                    row = {str(k or "").strip().casefold(): str(v or "").strip() for k, v in (raw or {}).items()}
+                    row_uploaded = []
+                    try:
+                        title = row.get("title", "")[:180]
+                        category = row.get("category", "").casefold().replace(" ", "_").replace("-", "_")
+                        category_aliases = {"rental": "residential", "rentals": "residential", "short_stay": "short_stay", "bnb": "short_stay", "airbnb": "short_stay", "land": "land_sale", "plots": "land_sale", "sale": "property_sale", "property_for_sale": "property_sale", "commercial_property": "commercial", "warehouse": "industrial", "warehouses": "industrial", "student_accommodation": "residential"}
+                        category = category_aliases.get(category, category)
+                        property_type = row.get("property_type", "")[:120]
+                        price_amount = float(row.get("price_amount", "0").replace(",", "").replace("KSh", "").replace("KES", "").strip() or 0)
+                        price_period = row.get("price_period", "per month").casefold()
+                        price_period = {"monthly": "per month", "nightly": "per night", "daily": "per day", "yearly": "per year", "sale": "total price"}.get(price_period, price_period)
+                        location_name = row.get("location_name", "")[:180]
+                        county_raw = row.get("county", "")
+                        county = next((name for name in COUNTY_CONSTITUENCIES if name.casefold() == county_raw.casefold() or slugify(name) == slugify(county_raw)), "")
+                        advertiser = row.get("advertiser", "")[:180]
+                        if not title or category not in CATEGORY_META or not property_type or price_amount <= 0 or price_period not in PRICE_PERIODS or not location_name or not county or not advertiser:
+                            raise ValueError("title, valid category/type, positive actual price, price period, recognised county, location and advertiser are required")
+                        gallery = []
+                        requested_photos = [x.strip() for x in re.split(r"[;,]", row.get("photos", "")) if x.strip()]
+                        for photo_name in requested_photos[:MAX_LISTING_IMAGES]:
+                            content = photo_bytes.get(Path(photo_name.replace("\\", "/")).name.casefold())
+                            if not content:
+                                continue
+                            from werkzeug.datastructures import FileStorage as _FileStorage
+                            fs = _FileStorage(stream=io.BytesIO(content), filename=Path(photo_name.replace("\\", "/")).name)
+                            saved_name = save_upload(fs, SOURCE_LISTING_UPLOAD_DIR, ALLOWED_IMAGE_EXTENSIONS)
+                            uploaded_files.append(saved_name)
+                            row_uploaded.append(saved_name)
+                            gallery.append({"file": saved_name, "label": "Exterior" if not gallery else "Interior"})
+                        source_url = safe_external_url(row.get("source_url", ""))
+                        source_name = row.get("source_name", "Authorised inventory import")[:160]
+                        source_reference = row.get("source_reference", "")[:160]
+                        description = row.get("description", "")[:5000]
+                        bedrooms = int(row.get("bedrooms", "") or 0) or None
+                        bathrooms = int(row.get("bathrooms", "") or 0) or None
+                        conn.execute("""INSERT INTO source_listings(
+                            source_key,category,property_type,title,description,price_amount,price_period,
+                            bedrooms,bathrooms,floor_area,location_name,county,local_area,image_url,source_url,
+                            source_name,advertiser,source_reference,source_added_at,source_checked_at,gallery_images,
+                            unit_options,active,display_order,created_at,updated_at,permission_granted,
+                            availability_confirmed,advertiser_authorized,location_confirmed,permission_notes,
+                            contact_phone,contact_email,import_batch,verified_at,fresh_until
+                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                            (f"csv-{uuid.uuid4().hex}", category, property_type, title, description, price_amount,
+                             price_period, bedrooms, bathrooms, row.get("floor_area", "")[:80], location_name,
+                             county, row.get("local_area", "")[:180], "", source_url, source_name, advertiser,
+                             source_reference, now_iso(), "", json.dumps(gallery), "[]", 0, 0, now_iso(), now_iso(),
+                             0, 0, 0, 0, row.get("permission_notes", "")[:1000], row.get("contact_phone", "")[:80],
+                             row.get("contact_email", "")[:180], batch_id, "", ""))
+                        imported += 1
+                    except (ValueError, TypeError, sqlite3.IntegrityError) as exc:
+                        for filename in row_uploaded:
+                            (SOURCE_LISTING_UPLOAD_DIR / filename).unlink(missing_ok=True)
+                            if filename in uploaded_files:
+                                uploaded_files.remove(filename)
+                        skipped.append(f"Row {row_number}: {str(exc)[:160]}")
+                if imported:
+                    audit("source_inventory_csv_imported", "source_listings", batch_id, f"Imported {imported} private records; skipped {len(skipped)} rows")
+                    flash(f"Imported {imported} private property records. None are public until permissions, authority, availability and location are checked. {len(skipped)} row(s) skipped.", "success")
+                else:
+                    for filename in uploaded_files:
+                        (SOURCE_LISTING_UPLOAD_DIR / filename).unlink(missing_ok=True)
+                    flash("No property rows were imported. " + (skipped[0] if skipped else "Check the CSV data and required columns."), "error")
+                if skipped:
+                    flash("Import notes: " + " | ".join(skipped[:6]), "warning")
+            except (ValueError, UnicodeDecodeError, zipfile.BadZipFile, OSError) as exc:
+                for filename in uploaded_files:
+                    (SOURCE_LISTING_UPLOAD_DIR / filename).unlink(missing_ok=True)
+                flash(f"Import failed: {exc}", "error")
         return redirect(url_for("admin_source_listings"))
     rows = get_db().execute("SELECT * FROM source_listings ORDER BY display_order,id").fetchall()
     source_photo_counts = {row["id"]: len(source_photo_entries(row)) for row in rows}
+    source_public_status = {row["id"]: is_source_listing_public(row) for row in rows}
     return render_template("admin_source_listings.html", source_rows=rows,
-                           source_photo_counts=source_photo_counts, page_title="Imported properties")
+                           source_photo_counts=source_photo_counts,
+                           source_public_status=source_public_status,
+                           page_title="Imported properties")
+
+
+@app.post("/manage-admin/imported-properties/<int:item_id>/verify")
+@admin_required
+def admin_verify_imported_property(item_id: int):
+    item = get_db().execute("SELECT * FROM source_listings WHERE id=?", (item_id,)).fetchone()
+    if not item:
+        abort(404)
+    checks = {
+        "permission_granted": bool(request.form.get("permission_granted")),
+        "availability_confirmed": bool(request.form.get("availability_confirmed")),
+        "advertiser_authorized": bool(request.form.get("advertiser_authorized")),
+        "location_confirmed": bool(request.form.get("location_confirmed")),
+    }
+    notes = request.form.get("permission_notes", "").strip()[:1000]
+    has_price = float(item["price_amount"] or 0) > 0
+    has_location = bool(str(item["location_name"] or "").strip() and str(item["county"] or "").strip())
+    has_contact = bool(str(item["contact_phone"] or item["contact_email"] or "").strip())
+    has_photo = source_local_photo_count(item) > 0
+    ready = all(checks.values()) and bool(notes) and has_price and has_location and has_contact and has_photo
+    checked_at = now_iso()
+    fresh_until = (datetime.now(timezone.utc) + timedelta(days=14)).replace(microsecond=0).isoformat() if ready else ""
+    get_db().execute("""UPDATE source_listings SET permission_granted=?,availability_confirmed=?,advertiser_authorized=?,
+        location_confirmed=?,permission_notes=?,active=?,verified_at=?,fresh_until=?,source_checked_at=?,updated_at=? WHERE id=?""",
+        (int(checks["permission_granted"]), int(checks["availability_confirmed"]), int(checks["advertiser_authorized"]),
+         int(checks["location_confirmed"]), notes, int(ready), checked_at if ready else "", fresh_until,
+         checked_at if ready else "", checked_at, item_id))
+    audit("source_listing_verified" if ready else "source_listing_verification_incomplete", "source_listing", item_id,
+          "Four checks, price, contact, location and local photos passed; fresh for 14 days" if ready else "Kept private because one or more checks or required details were missing")
+    if ready:
+        flash("PataMahali checked: property published for 14 days. Reconfirm availability before the freshness period ends.", "success")
+    else:
+        flash("The property remains private. Complete all four checks, add permission evidence, a real price, county/location, contact and a local photograph.", "warning")
+    return redirect(url_for("admin_source_listings"))
 
 
 @app.route("/manage-admin/source-listings/<int:item_id>/photos", methods=["GET", "POST"])
@@ -2988,9 +3426,14 @@ def admin_source_listing_photos(item_id: int):
 def source_listing_media(filename):
     if Path(filename).name != filename or Path(filename).suffix.lower().lstrip(".") not in ALLOWED_IMAGE_EXTENSIONS:
         abort(404)
-    if not get_db().execute("SELECT 1 FROM source_listings WHERE gallery_images LIKE ? AND active=1 LIMIT 1", (f"%{filename}%",)).fetchone():
+    rows = get_db().execute("SELECT * FROM source_listings WHERE gallery_images LIKE ?", (f"%{filename}%",)).fetchall()
+    user = get_current_user()
+    is_admin = bool(user and user["role"] == "admin")
+    if not any(is_source_listing_public(row) for row in rows) and not (is_admin and rows):
         abort(404)
-    response = send_from_directory(SOURCE_LISTING_UPLOAD_DIR, filename, max_age=86400)
+    if not (SOURCE_LISTING_UPLOAD_DIR / filename).is_file():
+        abort(404)
+    response = send_from_directory(SOURCE_LISTING_UPLOAD_DIR, filename, max_age=86400 if any(is_source_listing_public(row) for row in rows) else 0)
     response.headers["X-Content-Type-Options"] = "nosniff"
     return response
 
@@ -3311,9 +3754,24 @@ def admin_remove_visitor_record(visitor_key):
 @admin_required
 def admin_analytics():
     conn = get_db()
-    sessions = conn.execute("SELECT v.*,COALESCE(NULLIF(u.full_name,''),NULLIF(v.contact_name,'')) AS full_name,u.business_name,COALESCE(NULLIF(u.phone,''),NULLIF(v.contact_phone,'')) AS account_phone FROM visitor_sessions v LEFT JOIN users u ON v.user_id=u.id WHERE v.role != 'administrator' AND v.last_path NOT LIKE ? AND v.last_path NOT LIKE '/manage-admin%' ORDER BY v.last_seen DESC LIMIT 250", (ADMIN_ROOT.rstrip('/') + '%',)).fetchall()
-    top_pages = conn.execute("SELECT e.path,COUNT(*) AS hits,COUNT(DISTINCT CASE WHEN v.contact_phone != '' THEN 'phone:' || v.contact_phone WHEN v.user_id IS NOT NULL THEN 'account:' || v.user_id ELSE 'browser:' || v.visitor_key END) AS visitors FROM visitor_events e JOIN visitor_sessions v ON v.visitor_key=e.visitor_key WHERE e.event_type='page_view' AND e.details != 'administrator' AND e.path NOT LIKE '/manage-admin%' AND e.path NOT LIKE ? GROUP BY e.path ORDER BY hits DESC LIMIT 15", (ADMIN_ROOT + '%',)).fetchall()
-    search_events = conn.execute("SELECT details,created_at FROM visitor_events WHERE event_type='property_search' ORDER BY id DESC LIMIT 1500").fetchall()
+    public_role_sql = "role NOT IN ('administrator','partner') AND last_path NOT LIKE '/manage-admin%'"
+    sessions = conn.execute("""SELECT v.*,
+        COALESCE(NULLIF(u.full_name,''),NULLIF(v.contact_name,'')) AS full_name,
+        u.business_name,COALESCE(NULLIF(u.phone,''),NULLIF(v.contact_phone,'')) AS account_phone
+        FROM visitor_sessions v LEFT JOIN users u ON v.user_id=u.id
+        WHERE v.role NOT IN ('administrator','partner') AND v.last_path NOT LIKE '/manage-admin%'
+        ORDER BY v.last_seen DESC LIMIT 250""").fetchall()
+    top_pages = conn.execute("""SELECT e.path,COUNT(*) AS hits,COUNT(DISTINCT e.visitor_key) AS visitors
+        FROM visitor_events e JOIN visitor_sessions v ON v.visitor_key=e.visitor_key
+        WHERE e.event_type='page_view' AND v.traffic_class='human_candidate' AND v.engaged=1
+          AND v.role NOT IN ('administrator','partner') AND e.path NOT LIKE '/manage-admin%'
+        GROUP BY e.path ORDER BY hits DESC LIMIT 15""").fetchall()
+    search_events = conn.execute("""SELECT e.details,e.created_at FROM visitor_events e
+        JOIN visitor_sessions v ON v.visitor_key=e.visitor_key
+        WHERE e.event_type='property_search' AND v.traffic_class='human_candidate' AND v.engaged=1
+          AND v.role NOT IN ('administrator','partner')
+          AND e.details NOT LIKE '%search_term_string%' AND e.details NOT LIKE '%{\"q\":\"\"%'
+        ORDER BY e.created_at DESC,e.id DESC LIMIT 1500""").fetchall()
     popular_counter, failed_counter = Counter(), Counter()
     popular_meta, failed_meta = {}, {}
     for event in search_events:
@@ -3321,30 +3779,86 @@ def admin_analytics():
             data = json.loads(event["details"] or "{}")
         except (TypeError, json.JSONDecodeError):
             continue
+        raw_q = str(data.get("raw_q", "") or data.get("q", "")).strip()
+        if "{search_term_string}" in raw_q.casefold() or "search_term_string" in raw_q.casefold():
+            continue
         parts = [str(data.get(k, "")).strip() for k in ("q", "location", "category", "type") if str(data.get(k, "")).strip()]
-        query_label = " · ".join(parts) or "Browse all places"
+        if not parts and not raw_q:
+            continue
+        query_label = " · ".join(parts) or raw_q or "Browse all places"
         normalized = re.sub(r"\s+", " ", query_label.casefold()).strip()
         popular_counter[normalized] += 1
-        popular_meta[normalized] = {"label": query_label, "latest": event["created_at"], "count": data.get("count", 0)}
+        # Events are read newest-first; keep the first (latest) match count/date.
+        if normalized not in popular_meta:
+            popular_meta[normalized] = {"label": query_label, "latest": event["created_at"], "count": data.get("count", 0)}
         if bool(data.get("no_match")) or int(data.get("count", 0) or 0) == 0:
             failed_counter[normalized] += 1
-            failed_meta[normalized] = {"label": query_label, "latest": event["created_at"]}
-    popular_searches = [{"label": popular_meta[key]["label"], "searches": count, "latest": popular_meta[key]["latest"], "last_count": popular_meta[key]["count"]} for key, count in popular_counter.most_common(12)]
-    failed_searches = [{"label": failed_meta[key]["label"], "searches": count, "latest": failed_meta[key]["latest"]} for key, count in failed_counter.most_common(12)]
+            if normalized not in failed_meta:
+                failed_meta[normalized] = {"label": query_label, "latest": event["created_at"]}
+    popular_searches = [{"label": popular_meta[key]["label"], "searches": count,
+                         "latest": popular_meta[key]["latest"], "last_count": popular_meta[key]["count"]}
+                        for key, count in popular_counter.most_common(12)]
+    failed_searches = [{"label": failed_meta[key]["label"], "searches": count,
+                        "latest": failed_meta[key]["latest"]}
+                       for key, count in failed_counter.most_common(12)]
     now = datetime.now(timezone.utc)
     day_start = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
     active_after = (now - timedelta(minutes=15)).isoformat()
+    candidate_filter = "traffic_class='human_candidate' AND role NOT IN ('administrator','partner') AND last_path NOT LIKE '/manage-admin%'"
     totals = {
-        "sessions": conn.execute("SELECT COUNT(DISTINCT visitor_key) FROM visitor_sessions WHERE role != 'administrator' AND last_path NOT LIKE ? AND last_path NOT LIKE '/manage-admin%'", (ADMIN_ROOT.rstrip('/') + '%',)).fetchone()[0],
-        "returning": conn.execute("SELECT COUNT(DISTINCT visitor_key) FROM visitor_sessions v WHERE role != 'administrator' AND last_path NOT LIKE ? AND last_path NOT LIKE '/manage-admin%' AND (visit_count>1 OR (contact_phone != '' AND contact_phone IN (SELECT contact_phone FROM visitor_sessions WHERE contact_phone != '' GROUP BY contact_phone HAVING COUNT(*)>1)) OR (user_id IS NOT NULL AND user_id IN (SELECT user_id FROM visitor_sessions WHERE user_id IS NOT NULL GROUP BY user_id HAVING COUNT(*)>1)))", (ADMIN_ROOT.rstrip('/') + '%',)).fetchone()[0],
-        "shared": conn.execute("SELECT COUNT(DISTINCT visitor_key) FROM visitor_sessions WHERE role != 'administrator' AND location_shared=1 AND last_path NOT LIKE ? AND last_path NOT LIKE '/manage-admin%'", (ADMIN_ROOT.rstrip('/') + '%',)).fetchone()[0],
-        "today": conn.execute("SELECT COUNT(DISTINCT CASE WHEN v.contact_phone != '' THEN 'phone:' || v.contact_phone WHEN v.user_id IS NOT NULL THEN 'account:' || v.user_id ELSE 'browser:' || v.visitor_key END) FROM visitor_events e JOIN visitor_sessions v ON v.visitor_key=e.visitor_key WHERE e.event_type='page_view' AND e.details != 'administrator' AND e.path NOT LIKE ? AND e.path NOT LIKE '/manage-admin%' AND e.created_at>=?", (ADMIN_ROOT + '%', day_start)).fetchone()[0],
-        "active": conn.execute("SELECT COUNT(DISTINCT visitor_key) FROM visitor_sessions WHERE role != 'administrator' AND last_seen>=? AND last_path NOT LIKE ? AND last_path NOT LIKE '/manage-admin%'", (active_after, ADMIN_ROOT.rstrip('/') + '%')).fetchone()[0],
-        "mobile": conn.execute("SELECT COUNT(DISTINCT visitor_key) FROM visitor_sessions WHERE role != 'administrator' AND last_path NOT LIKE ? AND last_path NOT LIKE '/manage-admin%' AND (device LIKE '%phone%' OR device LIKE '%Mobile%' OR device LIKE '%iPhone%' OR device LIKE '%iPad%' OR device LIKE '%Android%')", (ADMIN_ROOT.rstrip('/') + '%',)).fetchone()[0],
-        "searches": conn.execute("SELECT COUNT(*) FROM visitor_events WHERE event_type='property_search'").fetchone()[0],
+        "sessions": conn.execute(f"SELECT COUNT(*) FROM visitor_sessions WHERE {candidate_filter}").fetchone()[0],
+        "engaged": conn.execute(f"SELECT COUNT(*) FROM visitor_sessions WHERE {candidate_filter} AND engaged=1").fetchone()[0],
+        "unengaged": conn.execute(f"SELECT COUNT(*) FROM visitor_sessions WHERE {candidate_filter} AND engaged=0").fetchone()[0],
+        "known_crawlers": conn.execute("SELECT COUNT(*) FROM visitor_sessions WHERE traffic_class='known_crawler'").fetchone()[0],
+        "ai_crawlers": conn.execute("SELECT COUNT(*) FROM visitor_sessions WHERE traffic_class='ai_crawler'").fetchone()[0],
+        "suspected_automation": conn.execute("SELECT COUNT(*) FROM visitor_sessions WHERE traffic_class='suspected_automation'").fetchone()[0],
+        "legacy_unknown": conn.execute("SELECT COUNT(*) FROM visitor_sessions WHERE traffic_class='legacy_unknown'").fetchone()[0],
+        "returning": conn.execute(f"SELECT COUNT(*) FROM visitor_sessions WHERE {candidate_filter} AND engaged=1 AND visit_count>1").fetchone()[0],
+        "shared": conn.execute(f"SELECT COUNT(*) FROM visitor_sessions WHERE {candidate_filter} AND location_shared=1").fetchone()[0],
+        "today": conn.execute("""SELECT COUNT(DISTINCT v.visitor_key) FROM visitor_events e
+            JOIN visitor_sessions v ON v.visitor_key=e.visitor_key
+            WHERE e.event_type='page_view' AND v.traffic_class='human_candidate' AND v.engaged=1
+              AND v.role NOT IN ('administrator','partner') AND e.created_at>=?""", (day_start,)).fetchone()[0],
+        "active": conn.execute(f"SELECT COUNT(*) FROM visitor_sessions WHERE {candidate_filter} AND engaged=1 AND last_seen>=?", (active_after,)).fetchone()[0],
+        "mobile": conn.execute(f"SELECT COUNT(*) FROM visitor_sessions WHERE {candidate_filter} AND engaged=1 AND (device LIKE '%phone%' OR device LIKE '%Mobile%' OR device LIKE '%iPhone%' OR device LIKE '%iPad%' OR device LIKE '%Android%')").fetchone()[0],
+        "searches": conn.execute("""SELECT COUNT(*) FROM visitor_events e JOIN visitor_sessions v ON v.visitor_key=e.visitor_key
+            WHERE e.event_type='property_search' AND v.traffic_class='human_candidate' AND v.engaged=1
+              AND v.role NOT IN ('administrator','partner') AND e.details NOT LIKE '%search_term_string%'""").fetchone()[0],
         "no_results": sum(failed_counter.values()),
     }
-    return render_template("admin_analytics.html", sessions=sessions, top_pages=top_pages, popular_searches=popular_searches, failed_searches=failed_searches, totals=totals)
+    return render_template("admin_analytics.html", sessions=sessions, top_pages=top_pages,
+                           popular_searches=popular_searches, failed_searches=failed_searches, totals=totals)
+
+
+@app.post("/api/analytics/engagement")
+def record_analytics_engagement():
+    user = get_current_user()
+    if user and user["role"] in {"admin", "owner", "agent", "host", "business"}:
+        return jsonify({"ok": True, "counted": False}), 202
+    key = current_visitor_key()
+    row = get_db().execute("SELECT traffic_class,engaged,first_seen,role FROM visitor_sessions WHERE visitor_key=?", (key,)).fetchone()
+    if not row or row["traffic_class"] != "human_candidate" or row["role"] in {"administrator", "partner"}:
+        return jsonify({"ok": True, "counted": False}), 202
+    try:
+        started = datetime.fromisoformat(row["first_seen"])
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return jsonify({"ok": True, "counted": False}), 202
+    stamp = datetime.now(timezone.utc)
+    if (stamp - started).total_seconds() < 1.8:
+        return jsonify({"ok": True, "counted": False}), 202
+    if not row["engaged"]:
+        get_db().execute("UPDATE visitor_sessions SET engaged=1,engaged_at=? WHERE visitor_key=?", (stamp.replace(microsecond=0).isoformat(), key))
+        referrer = request.referrer or ""
+        try:
+            engaged_path = urlparse(referrer).path or "/"
+        except Exception:
+            engaged_path = "/"
+        if not engaged_path.startswith("/"):
+            engaged_path = "/"
+        log_event("engaged_page", engaged_path[:500], "interaction after 1.8 seconds")
+    return jsonify({"ok": True, "counted": True}), 200
 
 @app.post("/api/location")
 def save_opt_in_location():
@@ -3861,52 +4375,48 @@ def favicon():
 @app.route("/robots.txt")
 def robots_txt():
     base = public_base()
-    # Do not block authentication-only URLs here: crawlers need to fetch their
-    # noindex X-Robots-Tag response. Real privacy is enforced by login_required,
-    # partner_required and admin_required, not by robots.txt.
-    return app.response_class(
-        f"User-agent: *\nAllow: /\nSitemap: {base}/sitemap.xml\n",
-        mimetype="text/plain",
-    )
+    # These paths require authentication. Disallowing discovery is not access
+    # control; the Flask routes continue to enforce authentication independently.
+    rules = [
+        "User-agent: *", "Allow: /", "Disallow: /manage-admin/",
+        f"Disallow: {ADMIN_ROOT}", "Disallow: /partner/", "Disallow: /login",
+        "Disallow: /join", "Disallow: /logout", f"Sitemap: {base}/sitemap.xml", "",
+    ]
+    return app.response_class("\n".join(rules), mimetype="text/plain")
 
 
 @app.route("/sitemap.xml")
 def sitemap_xml():
     from xml.sax.saxutils import escape
     base = public_base()
-    # Core public destinations. Exclude sign-in, account, admin and legal utility
-    # URLs; the sitemap should focus on pages useful to property seekers.
-    locs = [
-        base + "/", base + "/homes", base + "/partners", base + "/places",
-        base + "/about", base + "/company", base + "/how-to-use", base + "/contact",
-        base + "/get-your-own-site",
-    ]
-    for county, constituencies in COUNTY_CONSTITUENCIES.items():
-        county_path = url_for("county_page", county_slug=slugify(county))
-        locs.append(base + county_path)
-        for constituency in constituencies:
-            constituency_path = url_for("constituency_page", county_slug=slugify(county), constituency_slug=slugify(constituency))
-            locs.append(base + constituency_path)
-    # Search-intent hubs for rentals, land, sale property, hospitality, commerce and warehouses.
-    for category_slug, category_info in SEO_CATEGORY_PAGES.items():
-        if category_info["category"] in visible_categories():
-            locs.append(base + url_for("property_search_page", category_slug=category_slug))
-    # Submit category/location combinations only when real active inventory supports them.
-    # Broad county and constituency directories remain available regardless of inventory.
+    # Public product pages, the nine dedicated search-intent pages, and real
+    # property/place pages backed by current listings only.
+    locs = [base + "/", base + "/places", base + "/about", base + "/company", base + "/how-to-use", base + "/contact"]
+    for slug, info in SEO_CATEGORY_PAGES.items():
+        category = info["category"]
+        if category in {"all", "student_accommodation"} or category in visible_categories():
+            locs.append(base + "/" + slug)
     rows = public_listings(limit=10000)
-    listing_lastmod = {}
-    backed_county_categories = set()
-    backed_constituency_categories = set()
-    backed_area_categories = set()
+    listing_lastmod, listing_images_by_url = {}, {}
+    backed_county_categories, backed_constituency_categories, backed_area_categories = set(), set(), set()
     for row in rows:
+        detail_url = base + url_for("listing_detail", listing_id=row["id"])
+        changed = (row["updated_at"] or row["posted_at"] or "")[:10]
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", changed):
+            listing_lastmod[detail_url] = changed
         try:
-            changed = (row["updated_at"] or row["posted_at"] or "")[:10]
-            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", changed):
-                listing_lastmod[base + url_for("listing_detail", listing_id=row["id"])] = changed
-        except (KeyError, TypeError):
-            pass
+            photos = listing_images(row)
+        except Exception:
+            photos = []
+        image_urls = []
+        for filename in photos:
+            name = Path(str(filename)).name
+            if name and Path(name).suffix.lower().lstrip(".") in ALLOWED_IMAGE_EXTENSIONS:
+                image_urls.append(base + url_for("listing_media", filename=name))
+        if image_urls:
+            listing_images_by_url[detail_url] = image_urls[:12]
         if row["category"] in {info["category"] for info in SEO_CATEGORY_PAGES.values()}:
-            cat_slug = next((slug for slug, info in SEO_CATEGORY_PAGES.items() if info["category"] == row["category"]), None)
+            cat_slug = next((slug for slug, info in SEO_CATEGORY_PAGES.items() if info["category"] == row["category"] and slug not in {"real-estate-kenya", "student-accommodation-kenya"}), None)
             county_name = (row["county"] or "").strip()
             con_name = (row["constituency"] or "").strip()
             if cat_slug and county_name in COUNTY_CONSTITUENCIES:
@@ -3917,61 +4427,99 @@ def sitemap_xml():
                     if exact_area:
                         backed_area_categories.add((cat_slug, county_name, con_name, exact_area))
     for cat_slug, county_name in sorted(backed_county_categories):
-        locs.append(base + url_for("property_search_page", category_slug=cat_slug, county_slug=slugify(county_name)))
+        locs.append(base + "/property-search/" + cat_slug + "/" + slugify(county_name))
     for cat_slug, county_name, con_name in sorted(backed_constituency_categories):
-        locs.append(base + url_for("property_search_page", category_slug=cat_slug, county_slug=slugify(county_name), constituency_slug=slugify(con_name)))
+        locs.append(base + "/property-search/" + cat_slug + "/" + slugify(county_name) + "/" + slugify(con_name))
     for cat_slug, county_name, con_name, exact_area in sorted(backed_area_categories):
-        locs.append(base + url_for("property_search_page", category_slug=cat_slug, county_slug=slugify(county_name), constituency_slug=slugify(con_name), area_slug=slugify(exact_area)))
-    for row in rows:
-        locs.append(base + url_for("listing_detail", listing_id=row["id"]))
-        county = (row["county"] or "").strip()
-        if county and county in COUNTY_CONSTITUENCIES:
-            exact_area = (row["local_area"] or row["ward"] or "").strip()
-            if exact_area:
-                locs.append(base + url_for("place_area_page", county_slug=slugify(county), area_slug=slugify(exact_area)))
-            ward = (row["ward"] or "").strip()
-            constituency = (row["constituency"] or "").strip()
-            if ward and constituency and ward in ward_map(county).get(constituency, []):
-                locs.append(base + url_for("ward_page", county_slug=slugify(county), constituency_slug=slugify(constituency), ward_slug=slugify(ward)))
+        locs.append(base + "/property-search/" + cat_slug + "/" + slugify(county_name) + "/" + slugify(con_name) + "/" + slugify(exact_area))
+    # Imported source adverts are eligible only after the same publication gate
+    # used by public search and detail routes; pending records never enter the sitemap.
+    source_rows = get_db().execute("SELECT * FROM source_listings WHERE active=1 AND fresh_until>?", (now_iso(),)).fetchall()
+    for source_row in source_rows:
+        if not is_source_listing_public(source_row):
+            continue
+        detail_url = base + url_for("source_listing_detail", item_id=source_row["id"])
+        changed = (source_row["updated_at"] or source_row["source_checked_at"] or "")[:10]
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", changed):
+            listing_lastmod[detail_url] = changed
+        try:
+            source_gallery = json.loads(source_row["gallery_images"] or "[]")
+        except (TypeError, ValueError):
+            source_gallery = []
+        image_urls = []
+        for photo in source_gallery if isinstance(source_gallery, list) else []:
+            name = Path(str(photo.get("file") or "")).name if isinstance(photo, dict) else ""
+            if name and Path(name).suffix.lower().lstrip(".") in ALLOWED_IMAGE_EXTENSIONS and (SOURCE_LISTING_UPLOAD_DIR / name).is_file():
+                image_urls.append(base + url_for("source_listing_media", filename=name))
+        if image_urls:
+            listing_images_by_url[detail_url] = image_urls[:12]
+        if source_row["county"] in COUNTY_CONSTITUENCIES:
+            cat_slug = next((slug for slug, info in SEO_CATEGORY_PAGES.items()
+                             if info["category"] == source_row["category"]
+                             and slug not in {"real-estate-kenya", "student-accommodation-kenya"}), None)
+            if cat_slug:
+                # Imported adverts may support a county/category landing route,
+                # but must not invent constituency or ward pages.
+                locs.append(base + "/property-search/" + cat_slug + "/" + slugify(source_row["county"]))
+        locs.append(detail_url)
+    for url in listing_lastmod:
+        locs.append(url)
     locs = list(dict.fromkeys(locs))
     xml_urls = []
     for loc in locs:
         lastmod = listing_lastmod.get(loc)
         extra = f"<lastmod>{escape(lastmod)}</lastmod>" if lastmod else ""
-        xml_urls.append(f"<url><loc>{escape(loc)}</loc>{extra}</url>")
-    xml = '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + "".join(xml_urls) + "</urlset>"
+        image_xml = "".join("<image:image><image:loc>" + escape(image_url) + "</image:loc></image:image>" for image_url in listing_images_by_url.get(loc, []))
+        xml_urls.append(f"<url><loc>{escape(loc)}</loc>{extra}{image_xml}</url>")
+    xml = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+           '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" '
+           'xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">' + "".join(xml_urls) + "</urlset>")
     return app.response_class(xml, mimetype="application/xml")
-
 
 
 @app.route("/llms.txt")
 def llms_txt():
     base = public_base()
     body = [
-        "# Toror Technology & Innovations Ltd",
-        "A Kenyan technology company building and operating practical digital products, web platforms and business software.",
+        "# PataMahali",
+        "PataMahali is a Kenyan property discovery and accommodation marketplace operated by Toror Technology & Innovations Ltd.",
+        "Tagline: Find a place. Make it yours.",
         "",
-        "## Company", f"- Company profile: {base}/company",
-        "- Company name variants: Toror Technology & Innovations Ltd; Toror Technology and Innovations Ltd; Toror TRT.",
-        "- Public Instagram profile: https://www.instagram.com/trtechnologyinnovations/",
-        "- PataMahali is a Kenya-focused property discovery platform operated by Toror Technology & Innovations Ltd.",
-        "- Denmart is an online supermarket platform associated with the Toror digital product portfolio: https://denmart.co.ke/",
-        "- Travel, tours and group retreats: https://travel.trorinovationstech.co.ke/",
-        "- OEdge rides, delivery and moving services: https://oedge.onrender.com/services",
-        "- TRT furniture and interiors: https://trt-isfa.onrender.com/",
-        "- Luxhari fashion and modelling: https://luxhari.onrender.com/",
-        "- Toror apps and downloads: https://apps.trorinovationstech.co.ke/",
-        "- Barcode tools: https://barcode.trorinovationstech.co.ke/",
+        "## Operator",
+        "- Company: Toror Technology & Innovations Ltd (also written Toror Technology and Innovations Ltd; Toror TRT).",
+        f"- Company profile: {base}/company",
+        "- Official company website: https://trorinovationstech.co.ke/",
         "",
-        f"## {setting('site_name', 'PataMahali')}",
-        "", setting("site_description", "Kenya property marketplace for houses, rentals, land and commercial space."), "",
-        "## Core pages", f"- Home: {base}/", f"- Search properties: {base}/homes",
-        f"- Get your own website or app: {base}/get-your-own-site",
-        f"- All counties and place directory: {base}/places", f"- Property partners: {base}/partners",
-        *[f"- {info['label']}: {base}/property-search/{slug}" for slug, info in SEO_CATEGORY_PAGES.items()],
-        "", "## Location coverage", "The directory includes all 47 Kenyan counties and their 290 constituencies, plus curated ward, estate, town, road and locality links where available. Exact localities can also be entered by property owners.",
-        "", "## Listing trust", "A property photo on the home page may be illustrative. A property is advertised as a live listing only after it is submitted by a property partner and passes the platform's payment, identity, location and approval checks.",
-        "", "## Contact", f"- Site: {base}/", f"- Privacy: {base}/privacy", f"- Terms: {base}/terms", ""
+        "## What people can search for",
+        "- Residential rentals: houses, rooms, bedsitters, studios, flats, apartments, maisonettes, townhouses and affordable homes.",
+        "- Short stays: Airbnb-style accommodation, BnBs, hotels, guest houses, lodges, furnished apartments, serviced stays and holiday homes.",
+        "- Sales: houses, apartments, buildings, land, plots and farms.",
+        "- Commercial: shops, stalls, offices, showrooms and business premises.",
+        "- Industrial: warehouses, godowns, storage units, yards and factory space.",
+        "- Student housing: hostels, campus accommodation, student rooms and shared housing.",
+        "- Coverage: Kenyan counties, constituencies and supported towns, estates and neighbourhoods.",
+        "",
+        "## Main public pages",
+        f"- Home: {base}/",
+        *[f"- {info['label']}: {base}/{slug}" for slug, info in SEO_CATEGORY_PAGES.items()],
+        f"- County directory: {base}/places",
+        "",
+        "## Search language",
+        "Visitors may use English, Swahili, Sheng, spelling variants and local property terms, including: houses for rent, rooms to let, nyumba za kupanga, nyumba za kukodisha, keja, bedsitter, Airbnb, Aibnb, BnB, malazi, nyumba za wageni, houses for sale, nyumba za kuuza, land for sale, viwanja, shops for rent, ofisi za kupanga, warehouses, godowns, maghala and mabweni.",
+        "References to third-party accommodation or booking brands are search-intent vocabulary only; PataMahali does not claim affiliation with those providers.",
+        "",
+        "## Listing trust and safety",
+        "- Public partner listings require platform approval, payment status, partner verification, property checks and a current listing term.",
+        "- Separately imported adverts and photographs remain private until the administrator confirms permission to reuse the advert and photos, current availability, advertiser authority and location accuracy.",
+        "- A PataMahali checked label describes the stated platform checks; it is not a guarantee of title or legal ownership. Buyers and tenants should independently verify documents and payment recipients.",
+        "- Illustrative photography is not an individual property listing. PataMahali does not invent property availability or prices.",
+        "",
+        "## Contact and policies",
+        f"- Website: {base}/",
+        f"- Contact: {base}/contact",
+        f"- Privacy: {base}/privacy",
+        f"- Terms: {base}/terms",
+        "",
     ]
     return app.response_class("\n".join(body), mimetype="text/plain")
 

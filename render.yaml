@@ -17,3 +17,5 @@ services:
         sync: false
       - key: PUBLIC_BASE_URL
         value: https://trorinovationstech.co.ke
+      - key: DATA_DIR
+        value: /var/data

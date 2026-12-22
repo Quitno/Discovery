@@ -1,6 +1,6 @@
 {% extends 'base.html' %}
-{% block title %}Find Houses for Rent and Property in Kenya | PataMahali{% endblock %}
-{% block meta_description %}Find houses for rent in Kenya, bedsitters, apartments, homes for sale, land and plots, shops and offices. Search by county, constituency, estate and neighbourhood on PataMahali, a Kenyan house-hunting platform.{% endblock %}
+{% block title %}PataMahali Kenya | Find Rentals, Airbnb, Land and Property{% endblock %}
+{% block meta_description %}Find houses for rent, bedsitters, rooms to let, Airbnb-style stays, hotels, homes for sale, land, shops, offices and warehouses across Kenya on PataMahali.{% endblock %}
 {% block head %}
 <meta name="robots" content="index,follow,max-image-preview:large">
 <meta name="googlebot" content="index,follow,max-image-preview:large">
@@ -17,6 +17,29 @@
       <a class="pm-gateway pm-gateway-find" href="{{ url_for('homes') }}" aria-label="Find property"><span>Find property</span></a>
       <a class="pm-gateway pm-gateway-list" href="{{ url_for('partner_dashboard') if current_user and current_user['role'] in ['owner','agent','host','business'] else url_for('partner_register') }}" aria-label="Post property"><span>Post property</span></a>
     </div>
+  </div>
+</section>
+
+
+
+<section class="pm-search-discovery" aria-labelledby="pm-search-discovery-title">
+  <div class="pm-search-discovery-inner">
+    <span class="pm-network-eyebrow">PROPERTY DISCOVERY ACROSS KENYA</span>
+    <h2 id="pm-search-discovery-title">Find a place to rent, buy, stay or do business.</h2>
+    <p>Search houses for rent, bedsitters, apartments, furnished stays, hotels, land and plots, shops, offices and warehouses on PataMahali. Narrow your search by county, town, estate and neighbourhood, then open a property to view its photographs, features, price and contact details.</p>
+    <nav class="pm-search-category-links" aria-label="Popular property searches">
+      <a href="/real-estate-kenya">Real estate in Kenya</a>
+      <a href="/rentals-kenya">Houses &amp; rentals</a>
+      <a href="/airbnb-kenya">Airbnb &amp; short stays</a>
+      <a href="/hotels-guesthouses-kenya">Hotels &amp; guest houses</a>
+      <a href="/property-for-sale-kenya">Property for sale</a>
+      <a href="/land-for-sale-kenya">Land &amp; plots</a>
+      <a href="/commercial-property-kenya">Shops &amp; offices</a>
+      <a href="/student-accommodation-kenya">Student accommodation</a>
+      <a href="/warehouses-godowns-kenya">Warehouses &amp; godowns</a>
+      <a href="{{ url_for('places_index') }}">Browse all 47 counties</a>
+    </nav>
+    <div class="pm-search-discovery-footer"><span>A Kenyan digital property platform operated by Toror Technology &amp; Innovations Ltd.</span><a href="{{ url_for('company_profile') }}">Company profile ↗</a></div>
   </div>
 </section>
 
@@ -45,25 +68,6 @@
       <button class="pm-network-arrow pm-network-next" type="button" data-network-next aria-label="Scroll to next platforms">›</button>
     </div>
     <div class="pm-network-bottomline"><span>Swipe on mobile or use the arrows to explore.</span><a href="{{ url_for('company_profile') }}">View Toror Technology &amp; Innovations Ltd</a></div>
-  </div>
-</section>
-
-<section class="pm-search-discovery" aria-labelledby="pm-search-discovery-title">
-  <div class="pm-search-discovery-inner">
-    <span class="pm-network-eyebrow">PROPERTY DISCOVERY ACROSS KENYA</span>
-    <h2 id="pm-search-discovery-title">Find a place to rent, buy, stay or do business.</h2>
-    <p>Search houses for rent, bedsitters, apartments, furnished stays, hotels, land and plots, shops, offices and warehouses on PataMahali. Narrow your search by county, town, estate and neighbourhood, then open a property to view its photographs, features, price and contact details.</p>
-    <nav class="pm-search-category-links" aria-label="Popular property searches">
-      <a href="{{ url_for('homes', category='residential') }}">Houses &amp; rentals</a>
-      <a href="{{ url_for('homes', category='short_stay') }}">Airbnb &amp; short stays</a>
-      <a href="{{ url_for('homes', category='short_stay', type='Hotel room') }}">Hotels</a>
-      <a href="{{ url_for('homes', category='land_sale') }}">Land &amp; plots</a>
-      <a href="{{ url_for('homes', category='property_sale') }}">Property for sale</a>
-      <a href="{{ url_for('homes', category='commercial') }}">Shops &amp; offices</a>
-      <a href="{{ url_for('homes', category='industrial') }}">Warehouses</a>
-      <a href="{{ url_for('places_index') }}">Browse all 47 counties</a>
-    </nav>
-    <div class="pm-search-discovery-footer"><span>A Kenyan digital property platform operated by Toror Technology &amp; Innovations Ltd.</span><a href="{{ url_for('company_profile') }}">Company profile ↗</a></div>
   </div>
 </section>
 {% endblock %}

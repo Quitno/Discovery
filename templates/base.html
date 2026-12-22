@@ -123,7 +123,26 @@
   </footer>
   {% endif %}
   <script>window.APP_CSRF={{ session.get('csrf_token','')|tojson }};</script>
-  <script src="{{ url_for('static', filename='js/app.js', v='20261103-property-gallery-r17') }}" defer></script>
+  <script>
+  (()=>{
+    const privatePath=/^(\/manage-admin|\/promise212324|\/partner\/|\/login|\/join)/.test(location.pathname);
+    if(privatePath || !document.body || !window.fetch) return;
+    const started=Date.now(); let interacted=false, sent=false;
+    const send=()=>{
+      if(sent || !interacted || Date.now()-started<1800) return;
+      sent=true;
+      fetch('/api/analytics/engagement',{
+        method:'POST', credentials:'same-origin', keepalive:true,
+        headers:{'Content-Type':'application/json','X-CSRFToken':window.APP_CSRF||''},
+        body:JSON.stringify({path:location.pathname})
+      }).catch(()=>{sent=false;});
+    };
+    const onInteraction=()=>{interacted=true;send();};
+    ['pointerdown','pointermove','touchstart','keydown','scroll'].forEach(type=>document.addEventListener(type,onInteraction,{passive:true,once:true}));
+    window.setTimeout(send,1900);
+  })();
+  </script>
+  <script src="{{ url_for('static', filename='js/app.js', v='20261222-patamahali-v2') }}" defer></script>
   {% block scripts %}{% endblock %}
 </body>
 </html>

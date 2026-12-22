@@ -2,7 +2,7 @@
 {% block title %}{% if seo_page_title is defined %}{{ seo_page_title }}{% else %}{% if category == 'residential' %}Houses for Rent, Bedsitters &amp; Apartments in Kenya{% elif category == 'short_stay' and property_type == 'Hotel room' %}Hotels &amp; Guest Houses in Kenya{% elif category == 'short_stay' %}Airbnb, BnBs &amp; Short-Stay Accommodation in Kenya{% elif category == 'commercial' %}Shops, Offices &amp; Commercial Space for Rent in Kenya{% elif category == 'industrial' %}Warehouses, Godowns &amp; Industrial Space in Kenya{% elif category == 'land_sale' %}Land &amp; Plots for Sale in Kenya{% elif category == 'property_sale' %}Houses &amp; Apartments for Sale in Kenya{% else %}Find Property in Kenya{% endif %} | PataMahali{% endif %}{% endblock %}
 
 {% block meta_description %}{% if seo_meta_description is defined %}{{ seo_meta_description }}{% else %}{% if category == 'residential' %}Browse houses for rent in Kenya, bedsitters, rooms to let, studios and apartments. Filter rental properties by location, bedrooms and price on PataMahali.{% elif category == 'short_stay' and property_type == 'Hotel room' %}Explore hotel rooms, guest houses and accommodation in Kenya. Compare location, facilities, advertised prices and host details on PataMahali.{% elif category == 'short_stay' %}Find Airbnb, furnished apartments, holiday homes, BnBs and short-stay accommodation in Kenya. Search by county and local area on PataMahali.{% elif category == 'commercial' %}Find shops, offices, stalls and commercial premises for rent in Kenya. Explore available business spaces by county and neighbourhood on PataMahali.{% elif category == 'industrial' %}Browse warehouses, godowns, storage facilities and industrial spaces in Kenya. Compare location, size and asking price on PataMahali.{% elif category == 'land_sale' %}Explore land and plots for sale in Kenya, including residential, agricultural and commercial land. Search by county and location on PataMahali.{% elif category == 'property_sale' %}Browse houses, apartments and other property for sale in Kenya. Compare advertised property details and locations on PataMahali.{% else %}Search property for rent or sale across Kenya on PataMahali.{% endif %}{% endif %}{% endblock %}
-{% block head %}<meta name="robots" content="index,follow,max-image-preview:large"><meta property="og:title" content="{{ {'residential':'Homes & rentals','short_stay':'Hotels & short stays','commercial':'Shops & offices','industrial':'Warehouses & godowns','land_sale':'Land & plots','property_sale':'Property for sale'}.get(category,'Property search') }} across Kenya"><meta property="og:description" content="{{ self.meta_description()|striptags|trim }}">{% endblock %}
+{% block head %}<meta name="robots" content="noindex,follow"><meta property="og:title" content="{{ {'residential':'Homes & rentals','short_stay':'Hotels & short stays','commercial':'Shops & offices','industrial':'Warehouses & godowns','land_sale':'Land & plots','property_sale':'Property for sale'}.get(category,'Property search') }} across Kenya"><meta property="og:description" content="{{ self.meta_description()|striptags|trim }}">{% endblock %}
 {% block content %}
 <div class="browse-layout page-shell">
   <aside class="category-sidebar" id="homesSidebar" data-homes-sidebar aria-label="Property categories">
@@ -88,21 +88,8 @@
           {% endfor %}
         </div>
       {% endif %}
-      {% if show_preview_cards and preview_cards %}
-        <div class="unverified-preview-heading"><h2>Explore property examples</h2><p>These photo previews are unverified and are not confirmed available listings.</p></div>
-        <div class="unverified-preview-grid" aria-label="Unverified property previews">
-          {% for card in preview_cards %}
-          <article class="unverified-preview-card">
-            <a class="preview-photo" href="{{ url_for('homes', category=category, location=card.area.split(',')[0]) }}" aria-label="Search {{ category }} around {{ card.area }}">
-              <img src="{{ card.src }}" data-fallback-src="{{ card.fallback }}" data-secondary-src="{{ card.fallback2 }}" data-tertiary-src="{{ card.fallback3 }}" alt="{{ card.label }}" width="420" height="300" loading="{{ 'eager' if loop.index <= 6 else 'lazy' }}" fetchpriority="{{ 'high' if loop.index <= 4 else 'auto' }}" decoding="async" onerror="var n=Number(this.dataset.pmFallbackStep||0);var a=[this.dataset.fallbackSrc,this.dataset.secondarySrc,this.dataset.tertiarySrc].filter(Boolean);if(n<a.length){this.dataset.pmFallbackStep=String(n+1);this.src=a[n]}else{this.onerror=null;this.classList.add('image-fallback-exhausted');this.parentElement.classList.add('preview-photo-failed')}">
-              <span class="unverified-chip">UNVERIFIED</span>
-            </a>
-            <div class="preview-card-body"><h2><a href="{{ url_for('homes', category=category, location=card.area.split(',')[0]) }}">{{ card.title }}</a></h2><p class="preview-area"><span aria-hidden="true">⌖</span> {{ card.area }}</p></div>
-          </article>
-          {% endfor %}
-        </div>
-      {% elif not listings and not source_listings %}
-        <div class="finder-no-results"><h2>No live matches for these filters yet</h2><p>Try another area or widen the price and bedroom filters. Only current public listings appear in filtered results.</p><a class="button button-primary" href="{{ url_for('homes', category=category or 'residential') }}">Clear filters</a></div>
+      {% if not listings and not source_listings %}
+        <div class="finder-no-results"><h2>No live matches for these filters yet</h2><p>Try another area or widen the price and bedroom filters. PataMahali only displays current public property listings here.</p><a class="button button-primary" href="{{ url_for('homes', category=category or 'residential') }}">Clear filters</a></div>
       {% endif %}
     </section>
     {% if site_settings.get('promo_enabled','0') == '1' and (site_settings.get('promo_title') or site_settings.get('promo_text') or site_settings.get('promo_image') or promo_embed_url) %}

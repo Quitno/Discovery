@@ -1,4 +1,41 @@
 {% extends 'admin_base.html' %}{% block admin_content %}
-<section class="admin-panel"><div class="admin-panel-head"><div><h2>Imported property inventory</h2><p>Manage the additional property adverts kept separate from partner-submitted listings.</p></div><form method="post" data-confirm="Remove all imported property adverts? Your own partner listings will not be changed.">{{ csrf_field() }}<input type="hidden" name="action" value="delete_all"><button class="button button-small button-outline danger-outline" type="submit">Remove all imported</button></form></div>
-<div class="admin-review-list">{% for item in source_rows %}<article class="review-card"><div class="review-main"><div class="review-title-row"><div><span class="eyebrow">{{ item['county'] }} · #{{ item['id'] }}</span><h2>{{ item['title'] }}</h2><p>{{ item['location_name'] }}</p></div><div class="review-price"><strong>{{ money(item['price_amount']) }}</strong><small>{{ item['price_period'] }}</small></div></div><div class="review-meta"><span>Advertiser: <strong>{{ item['advertiser'] }}</strong></span><span>Original platform: {{ item['source_name'] }}</span><span>Reference: {{ item['source_reference'] }}</span><span>Photos: {{ source_photo_counts.get(item['id'], 0) }}</span><span>Checked: {{ item['source_checked_at'] }}</span></div><p class="review-description">{{ item['description'] }}</p></div><div class="review-actions"><a class="button button-small button-primary" href="{{ url_for('admin_source_listing_photos', item_id=item['id']) }}">Manage photos</a><a class="button button-small button-outline" href="{{ url_for('source_listing_detail', item_id=item['id']) }}" target="_blank">Preview on PataMahali</a><form method="post" action="{{ url_for('admin_source_listing_delete', item_id=item['id']) }}" data-confirm="Remove this imported property from PataMahali?">{{ csrf_field() }}<button class="button button-small button-outline danger-outline" type="submit">Delete advert</button></form></div></article>{% else %}<div class="empty-state"><h3>No imported adverts</h3><p>New imported property adverts will appear here.</p></div>{% endfor %}</div></section>
+<section class="admin-panel">
+  <div class="admin-panel-head"><div><h2>Authorised property inventory</h2><p>Import up to 250 property records from CSV with an optional ZIP of photographs. Every imported advert stays private until an administrator completes all four checks.</p></div>
+    <form method="post" data-confirm="Remove all imported property adverts? Your own partner listings will not be changed.">{{ csrf_field() }}<input type="hidden" name="action" value="delete_all"><button class="button button-small button-outline danger-outline" type="submit">Remove all imported</button></form>
+  </div>
+  <form method="post" enctype="multipart/form-data" class="admin-form-grid" style="padding:16px;border:1px solid var(--line,#ddd);border-radius:12px;margin:12px 0 22px">
+    {{ csrf_field() }}<input type="hidden" name="action" value="import_csv">
+    <label class="field"><span>Property inventory CSV</span><input type="file" name="csv_file" accept=".csv,text/csv" required><small>Required headers: title, category, property_type, price_amount, price_period, location_name, county, advertiser. Other columns: description, bedrooms, bathrooms, floor_area, local_area, photos, source_name, source_url, source_reference, contact_phone, contact_email, permission_notes.</small></label>
+    <label class="field"><span>Photographs ZIP (optional during import)</span><input type="file" name="photos_zip" accept=".zip,application/zip"><small>Use the CSV <code>photos</code> column to name files in this ZIP. Images are processed and stored locally as WebP. Maximum 100 MB ZIP, 12 MB per image.</small></label>
+    <div><button class="button button-primary" type="submit">Import up to 250 records</button><p class="small muted">Import is not permission to republish. No imported item becomes public automatically.</p></div>
+  </form>
+</section>
+<section class="admin-panel">
+  <div class="admin-panel-head"><div><h2>Imported property records</h2><p>Only properties with documented permission, confirmed availability, authorised advertisers, verified locations, local photographs and a current 14-day check may appear publicly.</p></div><span class="result-total">{{ source_rows|length }} records</span></div>
+  <div class="admin-review-list">
+  {% for item in source_rows %}
+    <article class="review-card">
+      <div class="review-main">
+        <div class="review-title-row"><div><span class="eyebrow">{{ item['county'] }} · #{{ item['id'] }} · {{ 'PUBLIC' if source_public_status.get(item['id'], false) else 'PRIVATE' }}</span><h2>{{ item['title'] }}</h2><p>{{ item['location_name'] }}{% if item['local_area'] %} · {{ item['local_area'] }}{% endif %}</p></div><div class="review-price"><strong>{{ money(item['price_amount']) }}</strong><small>{{ item['price_period'] }}</small></div></div>
+        <div class="review-meta"><span>Advertiser: <strong>{{ item['advertiser'] }}</strong></span><span>Source: {{ item['source_name'] }}</span><span>Reference: {{ item['source_reference'] or '—' }}</span><span>Local photos: {{ source_photo_counts.get(item['id'], 0) }}</span><span>Contact: {{ item['contact_phone'] or item['contact_email'] or 'Missing' }}</span><span>Fresh until: {{ item['fresh_until'] or 'Not verified' }}</span></div>
+        <p class="review-description">{{ item['description'] }}</p>
+        <p><strong>Permission evidence:</strong> {{ item['permission_notes'] or 'Not yet recorded' }}</p>
+        <div class="review-meta"><span>Reuse permission: {{ 'Yes' if item['permission_granted'] else 'No' }}</span><span>Availability: {{ 'Confirmed' if item['availability_confirmed'] else 'Not confirmed' }}</span><span>Advertiser authority: {{ 'Confirmed' if item['advertiser_authorized'] else 'Not confirmed' }}</span><span>Location: {{ 'Confirmed' if item['location_confirmed'] else 'Not confirmed' }}</span></div>
+      </div>
+      <div class="review-actions"><a class="button button-small button-outline" href="{{ url_for('admin_source_listing_photos', item_id=item['id']) }}">Manage photos</a><a class="button button-small button-outline" href="{{ url_for('source_listing_detail', item_id=item['id']) }}" target="_blank">Private preview</a>
+        <form method="post" action="{{ url_for('admin_verify_imported_property', item_id=item['id']) }}" class="admin-form-grid" style="padding:12px;border:1px solid var(--line,#ddd);border-radius:10px;min-width:260px">
+          {{ csrf_field() }}<strong>Required checks</strong>
+          <label><input type="checkbox" name="permission_granted" value="1" {{ 'checked' if item['permission_granted'] else '' }}> Permission to reuse advert and photos</label>
+          <label><input type="checkbox" name="availability_confirmed" value="1" {{ 'checked' if item['availability_confirmed'] else '' }}> Current availability confirmed</label>
+          <label><input type="checkbox" name="advertiser_authorized" value="1" {{ 'checked' if item['advertiser_authorized'] else '' }}> Owner/agent authority confirmed</label>
+          <label><input type="checkbox" name="location_confirmed" value="1" {{ 'checked' if item['location_confirmed'] else '' }}> Location and photographs checked</label>
+          <label class="field"><span>Evidence / permission notes</span><textarea name="permission_notes" rows="3" required>{{ item['permission_notes'] }}</textarea></label>
+          <button class="button button-small button-primary" type="submit">Save checks &amp; publish for 14 days</button>
+        </form>
+        <form method="post" action="{{ url_for('admin_source_listing_delete', item_id=item['id']) }}" data-confirm="Remove this imported property from PataMahali?">{{ csrf_field() }}<button class="button button-small button-outline danger-outline" type="submit">Delete advert</button></form>
+      </div>
+    </article>
+  {% else %}<div class="empty-state"><h3>No imported properties yet</h3><p>Use the CSV importer above when authorised inventory is available.</p></div>{% endfor %}
+  </div>
+</section>
 {% endblock %}
