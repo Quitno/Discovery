@@ -1563,11 +1563,22 @@ def build_discovery_previews(category="residential", property_type="", limit=Non
             "land_sale": "/static/img/property-scenes/residential-land.webp",
             "property_sale": "/static/img/property-scenes/apartment-building.webp",
         }.get(category, "/static/img/property-scenes/neighbourhood-hero.webp")
+        # Public discovery photography must be served from this application's
+        # local image cache or its bundled category scenes. Never hotlink a
+        # third-party property advert image from the gallery.
+        local_photo = ""
+        for candidate in (source.get("src", ""), source.get("fallback3", ""), fallback3):
+            if isinstance(candidate, str) and candidate.startswith("/static/img/"):
+                candidate_path = BASE_DIR / candidate.lstrip("/")
+                if candidate_path.is_file():
+                    local_photo = candidate
+                    break
+        if not local_photo:
+            local_photo = "/static/img/property-scenes/apartment-building.webp"
         results.append({
             "title": title, "area": area, "local_type": local_type,
-            "label": source.get("label", title), "src": source.get("src", ""),
-            "fallback": source.get("fallback", ""), "fallback2": source.get("fallback2", ""),
-            "fallback3": fallback3, "unverified": True, "category": category,
+            "label": source.get("label", title), "src": local_photo,
+            "category": category,
         })
     requested_area = (location_filter or "").strip().casefold()
     if requested_area:
@@ -1995,7 +2006,9 @@ def homes():
         source_photo_map=source_photo_map,
         source_inventory_count=len(source_results), seo_page_title=seo_page_title,
         seo_meta_description=seo_meta_description,
-        preview_cards=[], show_preview_cards=False, q=raw_q, category=category, property_type=property_type,
+        preview_cards=build_discovery_previews(category, property_type, limit=None, location_filter=""),
+        show_preview_cards=not any((q, location, min_price, max_price, min_beds)),
+        q=raw_q, category=category, property_type=property_type,
         location=location, min_price=min_price, max_price=max_price, bedrooms=min_beds,
         types=CATEGORY_META.get(category, {}).get("types", []),
         sorted_by_distance=bool(user_lat and user_lon), fuzzy_used=fuzzy_used,

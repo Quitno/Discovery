@@ -88,8 +88,21 @@
           {% endfor %}
         </div>
       {% endif %}
-      {% if not listings and not source_listings %}
+      {% if not listings and not source_listings and not (show_preview_cards and preview_cards) %}
         <div class="finder-no-results"><h2>No live matches for these filters yet</h2><p>Try another area or widen the price and bedroom filters. PataMahali only displays current public property listings here.</p><a class="button button-primary" href="{{ url_for('homes', category=category or 'residential') }}">Clear filters</a></div>
+      {% endif %}
+      {% if show_preview_cards and preview_cards %}
+        <div class="unverified-preview-heading"><h2>Explore homes and property spaces</h2></div>
+        <div class="unverified-preview-grid" aria-label="Property photography gallery">
+          {% for card in preview_cards %}
+          <article class="unverified-preview-card">
+            <a class="preview-photo" href="{{ url_for('homes', category=category) }}" aria-label="Browse {{ category }}">
+              <img src="{{ card.src }}" alt="{{ card.label }}" width="640" height="420" loading="{{ 'eager' if loop.index <= 6 else 'lazy' }}" fetchpriority="{{ 'high' if loop.index <= 4 else 'auto' }}" decoding="async">
+            </a>
+            <div class="preview-card-body"><h2>{{ card.title }}</h2></div>
+          </article>
+          {% endfor %}
+        </div>
       {% endif %}
     </section>
     {% if site_settings.get('promo_enabled','0') == '1' and (site_settings.get('promo_title') or site_settings.get('promo_text') or site_settings.get('promo_image') or promo_embed_url) %}
